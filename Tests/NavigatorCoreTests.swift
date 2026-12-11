@@ -1713,7 +1713,7 @@ final class ThumbnailKeyRulesTests: XCTestCase {
 
 final class VertexUpscaleRulesTests: XCTestCase {
     func testBothModelsKeepDistinctOutputsAndBatchSkipsBoth() {
-        XCTAssertEqual(AIUpscaleModel.allCases.map(\.rawValue), ["nb-pro", "gpt-image-2.5-sunburst"])
+        XCTAssertEqual(AIUpscaleModel.allCases.map(\.rawValue), ["nb3", "nb-pro", "gpt-image-2.5-sunburst"])
         XCTAssertEqual(AIUpscaleModel.pro.outputSuffix, "_upscaled")
         XCTAssertNotEqual(AIUpscaleModel.pro.outputSuffix, AIUpscaleModel.gpt25.outputSuffix)
         for model in AIUpscaleModel.allCases {
@@ -15162,5 +15162,45 @@ final class OldCopiesRulesTests: XCTestCase {
         XCTAssertEqual(stale, ["/Applications/Navigator.app", "/Users/u/Downloads/Navigator.app"])
         XCTAssertTrue(OldCopiesRules.isNewer("2.29.10", than: "2.29.9"))
         XCTAssertFalse(OldCopiesRules.isNewer("2.29.9", than: "2.29.10"))
+    }
+}
+
+final class NB3RulesTests: XCTestCase {
+    func testCustomSizeKeepsShapeWithinLimits() {
+        XCTAssertEqual(NB3.fitSize(width: 1024, height: 1024), "1024x1024")
+        XCTAssertEqual(NB3.fitSize(width: 4000, height: 2000), "2048x1024")      // no side over 2048
+        XCTAssertEqual(NB3.fitSize(width: 256, height: 256), "512x512")          // at least 512x512 in area
+        XCTAssertNil(NB3.fitSize(width: 900, height: 100))                       // beyond 8:1
+    }
+    func testCapabilitiesAndBatches() {
+        XCTAssertEqual(NB3.neededCapabilities(task: "UPSCALE"), ["image.model.gemini_nano_banana_3", "image.task_upscale"])
+        XCTAssertEqual(NB3.neededCapabilities(background: true, mask: true, customSize: true, history: true),
+                       ["image.model.gemini_nano_banana_3", "image.background", "image.mask", "image.size_custom", "image.multi_turn", "image.text_output"])
+        XCTAssertEqual(NB3.batches(Array(0..<30)).map(\.count), [14, 14, 2])
+        XCTAssertEqual(AIUpscaleModel.allCases.first, .nb3)
+        XCTAssertEqual(GeneratedSizeRules.requested(model: NB3.id, size: "1K"), "2K")
+    }
+    func testLayerNamesFromTheModelOrNumbered() {
+        XCTAssertEqual(NB3.layerNames(text: "1. Background\n2. **Volcano**\n- Sign", count: 3), ["Background", "Volcano", "Sign"])
+        XCTAssertEqual(NB3.layerNames(text: "Background\nVolcano", count: 3), ["Background", "Layer 1", "Layer 2"])
+    }
+    func testPSDLayerListAndNextName() {
+        XCTAssertEqual(PSDLayerRules.parseList("OK\n12\tGroup / Helmet\n7\tBackground"),
+                       [.init(id: "12", name: "Group / Helmet"), .init(id: "7", name: "Background")])
+        XCTAssertEqual(PSDLayerRules.parseList("ERROR nope"), [])
+        let psd = URL(fileURLWithPath: "/x/Hero.nb3-v2.psd")
+        XCTAssertEqual(PSDLayerRules.nextName(psd, exists: { $0.hasSuffix("v2.psd") }).lastPathComponent, "Hero.nb3-v3.psd")
+    }
+    func testPSDWriterProducesAFileImageIOReads() throws {
+        let w = 8, h = 6
+        let plate = PSDWriter.Layer(name: "Background", rgba: [UInt8](repeating: 0, count: w * h * 4).enumerated().map { $0.offset % 4 == 3 ? 255 : 40 })
+        var dot = [UInt8](repeating: 0, count: w * h * 4)
+        for i in [(2 * w + 3) * 4, (2 * w + 4) * 4] { dot[i] = 255; dot[i + 3] = 255 }   // two red pixels
+        let data = try XCTUnwrap(PSDWriter.build(width: w, height: h, layers: [plate, .init(name: "Gem ✦", rgba: dot)]))
+        XCTAssertEqual(Array(data.prefix(4)), Array("8BPS".utf8))
+        let src = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        let img = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        XCTAssertEqual(img.width, w); XCTAssertEqual(img.height, h)
+        XCTAssertNil(PSDWriter.build(width: w, height: h, layers: [.init(name: "bad", rgba: [0, 0, 0])]))
     }
 }

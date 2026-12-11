@@ -135,6 +135,7 @@ final class NavigatorFinderSync: FIFinderSync {
                 // Addressed by INDEX into Navigator's own `upscaleOptions`, so the two menus
                 // cannot drift: reorder that list and Finder follows. Titles are duplicated
                 // here because the extension is a separate target and can't import them.
+                add(m, "×4 (up to 4K) — Nano Banana 3", "upscale-nb3", Self.vertexIcon)
                 add(m, "→ 4K — Nano Banana Pro", "upscale-vertex", Self.vertexIcon)
                 add(m, "→ up to 4K — GPT Image 2.5", "upscale-gpt25", Self.icon(systemSymbol: "sparkles"))
                 m.addItem(.separator())
@@ -144,6 +145,14 @@ final class NavigatorFinderSync: FIFinderSync {
             if hasImage {
                 // Navigator shows the price and asks before spending.
                 add(sub, "Remove Heavy Outlines (AI)", "outline-gpt25", Self.icon(systemSymbol: "pencil.slash"))
+                // Nano Banana 3's own tools (2.29.16), company-metered; each shows its price first.
+                sub.addItem(submenu("Nano Banana 3 (AI)", Self.vertexIcon) { m in
+                    add(m, "Remove Background (AI)", "nb3-cutout", Self.icon(systemSymbol: "scissors"))
+                    add(m, "Split into Layers → PSD", "nb3-layers", Self.icon(systemSymbol: "square.3.layers.3d"))
+                    add(m, "Vectorize (layered SVG)", "nb3-svg", Self.icon(systemSymbol: "scribble.variable"))
+                    if imageCount == 1 { add(m, "Edit Region…", "nb3-region", Self.icon(systemSymbol: "paintbrush")) }
+                    add(m, "Remove Heavy Outlines", "nb3-outline", Self.icon(systemSymbol: "pencil.slash"))
+                })
             }
 
             // These open a Navigator window rather than running silently, so they read
@@ -164,6 +173,7 @@ final class NavigatorFinderSync: FIFinderSync {
         // block above — a PSD-only selection reaches nothing else here.
         if hasPSD, hasPS {
             add(sub, "Quick Export as PNG", "exportpng", Self.psIcon)
+            if urls.count == 1 { add(sub, "Edit a Layer (Nano Banana 3)…", "nb3-psdlayer", Self.vertexIcon) }
         }
         // Always offered: on a GDD it opens with that document picked and read; on
         // anything else it just opens the tool.

@@ -4772,13 +4772,191 @@ enum ExportRules {
 // MARK: - Upscale (Nano Banana Pro) → 4K
 
 /// Separate output names keep both models' results, and folder runs skip either.
+/// Nano Banana 3 (gemini-nano-banana-3, GA 2026-12-08, global): what Navigator asks of it (2.29.16).
+/// Same list price as Nano Banana 2.1. New on it, all through the metered service (1.6.0+): a built-in
+/// transparent background (a real RGBA PNG, no backing colour or keyer), an upscale task (1-14 pictures,
+/// no prompt, 2K/4K), mask edits, layered SVG, custom WIDTHxHEIGHT sizes and multi-turn editing.
+enum NB3 {
+    static let id = "gemini-nano-banana-3"
+    static let flag = "nb3"
+    static let name = "Nano Banana 3"
+    /// The most pictures one upscale call takes.
+    static let maxInputs = 14
+
+    /// A custom size with the picture's own shape: 512x512 to 2048x2048 in area, no side over 2048,
+    /// sides 1:8 to 8:1 (the meter's limits; the plugin's fitCustomSize). Nil beyond 1:8.
+    static func fitSize(width: Int, height: Int) -> String? {
+        let w = Double(width), h = Double(height), maxSide = 2048.0
+        guard w >= 1, h >= 1, max(w / h, h / w) <= 8 else { return nil }
+        var scale = min(1, (maxSide * maxSide / (w * h)).squareRoot(), maxSide / max(w, h))
+        if w * h * scale * scale < 512 * 512 { scale = (512 * 512 / (w * h)).squareRoot() }
+        let r: (Double) -> Int = scale > 1 ? { Int($0.rounded(.up)) } : { Int($0.rounded(.down)) }
+        return "\(max(1, r(w * scale)))x\(max(1, r(h * scale)))"
+    }
+
+    /// What a request needs the meter to offer, so an older revision is caught before anything is billed.
+    static func neededCapabilities(background: Bool = false, task: String? = nil, mask: Bool = false,
+                                   customSize: Bool = false, history: Bool = false) -> [String] {
+        ["image.model.gemini_nano_banana_3"]
+            + (background ? ["image.background"] : [])
+            + (task == "UPSCALE" ? ["image.task_upscale"] : task == "SVG_LAYERING" ? ["image.task_svg_layering"] : [])
+            + (mask ? ["image.mask"] : []) + (customSize ? ["image.size_custom"] : [])
+            + (history ? ["image.multi_turn", "image.text_output"] : [])
+    }
+
+    /// Price of one picture, the same list price as Nano Banana 2.1 (MEDIUM thinking adds a little).
+    static func cost(size: String) -> Double { size == "4K" ? 0.1134 : 0.0504 }
+
+    /// Pictures in groups the upscale task takes in one call.
+    static func batches<T>(_ xs: [T], size: Int = maxInputs) -> [[T]] {
+        stride(from: 0, to: xs.count, by: max(1, size)).map { Array(xs[$0..<min($0 + size, xs.count)]) }
+    }
+
+    /// The layer split, as the plugin's `layers` command asks for it (measured on the 4471 card).
+    static func layersPrompt(subjects: String?) -> String {
+        "Split this image into separate layers. First, one fully opaque background plate: the scene with every "
+        + "foreground subject removed and the space behind them filled in. Then each foreground subject as its own layer on a "
+        + "transparent background, at exactly the same size and position as in the original, ordered back to front"
+        + ((subjects?.isEmpty == false) ? ": \(subjects!)." : ".")
+        + " Keep every subject exactly as it is drawn in the original: the same shapes, colours, brightness and lettering."
+        + " Also write a short name for each layer, one per line, in the same order, starting with Background."
+    }
+
+    /// Layer names: the model's own list when it gives one per picture, else Background then numbers.
+    static func layerNames(text: String?, count: Int) -> [String] {
+        let told = (text ?? "").split(whereSeparator: \.isNewline).map { line -> String in
+            var t = String(line).trimmingCharacters(in: .whitespaces)
+            if let r = t.range(of: #"^(?:[-*\u2022]|\d+[.)])\s*"#, options: .regularExpression) { t.removeSubrange(r) }
+            return t.replacingOccurrences(of: #"[*_`]"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+        }.filter { !$0.isEmpty }
+        if told.count == count { return told }
+        return (0..<count).map { $0 == 0 ? "Background" : "Layer \($0)" }
+    }
+
+    static let removeBackgroundPrompt = "Remove the background. Keep the subject exactly as it is: the same shapes, colours, "
+        + "lighting, outlines, glows and lettering, in the same place and at the same size. Do not redraw, restyle or "
+        + "reframe anything."
+    static let outlinePrompt = "Remove the thick dark outline stroke around the artwork and repaint those edges as soft "
+        + "painted edge lighting that matches the art. Keep everything else exactly as it is: shapes, colours, lettering, "
+        + "position and size."
+}
+
+/// How much conversation the metered service can take back in one request: Cloud Run refuses over 32 MB (HTTP
+/// 413), and the new prompt and JSON need a little room.
+enum NBConversationRules {
+    static let maxWireBytes = 30_000_000
+}
+
+/// Edit a Layer's bookkeeping: the layer list the Photoshop script prints, and the next free "<name>.nb3-vN.psd".
+enum PSDLayerRules {
+    struct Layer: Equatable { let id: String; let name: String }
+    static func parseList(_ out: String) -> [Layer] {
+        var lines = out.split(whereSeparator: \.isNewline).map(String.init)
+        guard lines.first?.trimmingCharacters(in: .whitespaces) == "OK" else { return [] }
+        lines.removeFirst()
+        return lines.compactMap { l in
+            let p = l.split(separator: "\t", maxSplits: 1).map(String.init)
+            return p.count == 2 && !p[0].isEmpty ? Layer(id: p[0], name: p[1]) : nil
+        }
+    }
+    static func nextName(_ psd: URL, exists: (String) -> Bool) -> URL {
+        var base = psd.deletingPathExtension().lastPathComponent
+        if let r = base.range(of: #"\.nb3-v\d+$"#, options: .regularExpression) { base.removeSubrange(r) }
+        var n = 2
+        while exists(psd.deletingLastPathComponent().appendingPathComponent("\(base).nb3-v\(n).psd").path) { n += 1 }
+        return psd.deletingLastPathComponent().appendingPathComponent("\(base).nb3-v\(n).psd")
+    }
+}
+
+/// A layered Photoshop file from same-size RGBA layers, bottom first: each layer cropped to what it holds,
+/// RLE-compressed, with a merged preview over white. A Swift port of the AI Connect plugin's psd.mjs, so
+/// Navigator writes layer splits without Photoshop.
+enum PSDWriter {
+    struct Layer { let name: String; var rgba: [UInt8] }   // non-premultiplied RGBA, width*height*4
+
+    static func build(width: Int, height: Int, layers input: [Layer]) -> Data? {
+        guard width > 0, height > 0, !input.isEmpty, input.allSatisfy({ $0.rgba.count == width * height * 4 }) else { return nil }
+        var layers = input
+        // A fully see-through pixel shows nothing; models leave colour there, which does not compress.
+        for i in layers.indices { var px = layers[i].rgba; for p in stride(from: 0, to: px.count, by: 4) where px[p + 3] == 0 { px[p] = 0; px[p + 1] = 0; px[p + 2] = 0 }; layers[i].rgba = px }
+        var out = Data()
+        func u16(_ v: Int, _ d: inout Data) { d.append(UInt8((v >> 8) & 255)); d.append(UInt8(v & 255)) }
+        func u32(_ v: Int, _ d: inout Data) { for s in [24, 16, 8, 0] { d.append(UInt8((v >> s) & 255)) } }
+        func packBits(_ row: ArraySlice<UInt8>) -> [UInt8] {
+            let r = Array(row); var o: [UInt8] = []; var i = 0
+            while i < r.count {
+                var run = 1
+                while i + run < r.count, run < 128, r[i + run] == r[i] { run += 1 }
+                if run > 1 { o.append(UInt8(257 - run)); o.append(r[i]); i += run; continue }
+                var lit = 1
+                while i + lit < r.count, lit < 128, !(i + lit + 1 < r.count && r[i + lit] == r[i + lit + 1]) { lit += 1 }
+                o.append(UInt8(lit - 1)); o += r[i..<(i + lit)]; i += lit
+            }
+            return o
+        }
+        func channel(_ px: [UInt8], _ box: (l: Int, t: Int, r: Int, b: Int), _ c: Int) -> (counts: Data, rows: Data) {
+            var counts = Data(), rows = Data(); var row = [UInt8](repeating: 0, count: box.r - box.l)
+            for y in box.t..<box.b {
+                for x in 0..<(box.r - box.l) { row[x] = px[(y * width + box.l + x) * 4 + c] }
+                let p = packBits(row[...]); u16(p.count, &counts); rows.append(contentsOf: p)
+            }
+            return (counts, rows)
+        }
+        func bbox(_ px: [UInt8]) -> (l: Int, t: Int, r: Int, b: Int) {
+            var l = width, t = height, r = 0, b = 0
+            for y in 0..<height { for x in 0..<width where px[(y * width + x) * 4 + 3] != 0 { l = min(l, x); r = max(r, x + 1); t = min(t, y); b = max(b, y + 1) } }
+            return r > l ? (l, t, r, b) : (0, 0, width, height)
+        }
+        var records = Data(), data = Data()
+        for (n, layer) in layers.enumerated() {
+            let box = bbox(layer.rgba)
+            let chans = [3, 0, 1, 2].map { c in (id: c == 3 ? -1 : c, ch: channel(layer.rgba, box, c)) }
+            var rec = Data(); u32(box.t, &rec); u32(box.l, &rec); u32(box.b, &rec); u32(box.r, &rec); u16(4, &rec)
+            for c in chans { u16(c.id & 0xFFFF, &rec); u32(2 + c.ch.counts.count + c.ch.rows.count, &rec) }
+            let ascii = Array(layer.name.unicodeScalars.map { $0.isASCII && $0.value >= 32 ? UInt8($0.value) : UInt8(63) }.prefix(255))
+            var pascal = Data([UInt8(ascii.count)] + ascii); while pascal.count % 4 != 0 { pascal.append(0) }
+            let utf16 = Array(layer.name.utf16)
+            var luniBody = Data(); u32(utf16.count, &luniBody); for c in utf16 { u16(Int(c), &luniBody) }; if luniBody.count % 2 != 0 { luniBody.append(0) }
+            var luni = Data("8BIMluni".utf8); u32(luniBody.count, &luni); luni.append(luniBody)
+            var lyid = Data("8BIMlyid".utf8); u32(4, &lyid); u32(n + 2, &lyid)
+            var extra = Data(count: 8); extra.append(pascal); extra.append(luni); extra.append(lyid)
+            var tail = Data("8BIMnorm".utf8); tail.append(contentsOf: [255, 0, 0, 0]); u32(extra.count, &tail)
+            records.append(rec); records.append(tail); records.append(extra)
+            for c in chans { u16(1, &data); data.append(c.ch.counts); data.append(c.ch.rows) }
+        }
+        var info = Data(); u16(layers.count, &info); info.append(records); info.append(data)
+        if info.count % 2 != 0 { info.append(0) }
+        var section = Data(); u32(info.count, &section); section.append(info); section.append(Data(count: 4))
+        var merged = [UInt8](repeating: 255, count: width * height * 4)
+        for l in layers { for i in stride(from: 0, to: merged.count, by: 4) {
+            let a = Double(l.rgba[i + 3]) / 255
+            for c in 0..<3 { merged[i + c] = UInt8((Double(l.rgba[i + c]) * a + Double(merged[i + c]) * (1 - a)).rounded()) }
+        } }
+        out.append(Data("8BPS".utf8)); u16(1, &out); out.append(Data(count: 6)); u16(3, &out); u32(height, &out); u32(width, &out); u16(8, &out); u16(3, &out)
+        out.append(Data(count: 8)); u32(section.count, &out); out.append(section); u16(1, &out)
+        let planes = (0..<3).map { channel(merged, (0, 0, width, height), $0) }
+        for p in planes { out.append(p.counts) }
+        for p in planes { out.append(p.rows) }
+        return out
+    }
+}
+
 enum AIUpscaleModel: String, CaseIterable {
+    /// First: Nano Banana 3's own upscale task (2.29.16) — about half Pro's price at 4K, up to 14 pictures a call.
+    case nb3 = "nb3"
     case pro = "nb-pro"
     case gpt25 = "gpt-image-2.5-sunburst"
 
-    var name: String { self == .pro ? "Nano Banana Pro" : "GPT Image 2.5" }
-    var menuTitle: String { self == .pro ? "Upscale → 4K — Nano Banana Pro" : "Upscale → up to 4K — GPT Image 2.5" }
-    var outputSuffix: String { self == .pro ? "_upscaled" : "_gpt25_upscaled" }
+    var name: String { switch self { case .nb3: return NB3.name; case .pro: return "Nano Banana Pro"; case .gpt25: return "GPT Image 2.5" } }
+    var menuTitle: String {
+        switch self {
+        case .nb3: return "Upscale → 4K — Nano Banana 3"
+        case .pro: return "Upscale → 4K — Nano Banana Pro"
+        case .gpt25: return "Upscale → up to 4K — GPT Image 2.5"
+        }
+    }
+    var outputSuffix: String { switch self { case .nb3: return "_nb3_upscaled"; case .pro: return "_upscaled"; case .gpt25: return "_gpt25_upscaled" } }
+    var isVertex: Bool { self != .gpt25 }
 }
 
 enum VertexUpscaleRules {
@@ -12828,7 +13006,7 @@ enum GeneratedSizeRules {
         switch model {
         case "gemini-2.5-flash-image": return []
         case "gemini-3.1-flash-lite-image": return ["1K"]
-        case nanoBanana21: return ["2K", "4K"]   // the card lists 1K too; 2K is H5G's quality floor
+        case nanoBanana21, NB3.id: return ["2K", "4K"]   // the cards list 1K too; 2K is H5G's quality floor
         default: return ["1K", "2K", "4K"]
         }
     }
@@ -12849,7 +13027,7 @@ enum GeneratedSizeRules {
     /// The size actually sent. Nano Banana 2.1 is never asked for less than 2K — H5G's quality
     /// floor — so a 1K (or unset) request from any caller goes out as 2K.
     static func requested(model: String, size: String?) -> String? {
-        guard model == nanoBanana21 else { return size }
+        guard model == nanoBanana21 || model == NB3.id else { return size }
         return size == "4K" ? "4K" : "2K"
     }
 

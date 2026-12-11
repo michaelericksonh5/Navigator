@@ -2142,7 +2142,7 @@ enum ServiceIcon {
                               ai: @escaping (AIUpscaleModel) -> Void) -> some View {
     Menu {
         ForEach(AIUpscaleModel.allCases, id: \.self) { model in
-            Button { ai(model) } label: { serviceLabel(model.menuTitle, model == .pro ? ServiceIcon.vertex : ServiceIcon.openai) }
+            Button { ai(model) } label: { serviceLabel(model.menuTitle, model.isVertex ? ServiceIcon.vertex : ServiceIcon.openai) }
         }
         Divider()
         ForEach(upscaleOptions) { o in
@@ -2428,6 +2428,9 @@ private func encodePNG(_ cg: CGImage) -> Data? {
 // (downsampled scan so it's cheap).
 func imageHasTransparency(_ url: URL) -> Bool {
     guard let cg = loadCGImage(url) else { return false }
+    return cgHasTransparency(cg)
+}
+func cgHasTransparency(_ cg: CGImage) -> Bool {
     switch cg.alphaInfo {
     case .none, .noneSkipFirst, .noneSkipLast: return false
     default: break
@@ -4375,6 +4378,7 @@ private var activeAIUpscales = AIUpscaleActivity()
 /// Each image is redrawn at higher resolution and saved beside its source.
 /// Pro restores the source matte; GPT preserves its native transparent output.
 func upscaleImagesAI(_ srcs: [URL], model: AIUpscaleModel = .pro, onDone: (([URL]) -> Void)? = nil) {
+    if model == .nb3 { upscaleImagesNB3(srcs, onDone: onDone); return }
     let imgs = activeAIUpscales.claim(srcs.filter { isImageFile($0) && !PathRules.isOwnOutput($0, suffix: "_upscaled") }, model: model)
     guard !imgs.isEmpty else { NSSound.beep(); return }
     var submitted = false
@@ -4488,6 +4492,609 @@ func runGPTUpscale(_ src: URL) -> (saved: URL?, cost: Double, error: String?) {
     catch { return (nil, r.cost, "Couldn’t save cropped result; uncropped image is at \(dst.path).") }
     navLog("gpt upscale cost $\(String(format: "%.6f", r.cost)): \(src.lastPathComponent) \(size.w)×\(size.h) → \(b.w)×\(b.h) \(dst.lastPathComponent)")
     return (dst, r.cost, nil)
+}
+
+// MARK: - Nano Banana 3 (2.29.16)
+//
+// Measured on the meter 11 Dec 2026: the upscale task keeps a transparent picture transparent (a glow ring's
+// alpha 127/42 came back 124/38), so no backing colour or matte rebuild is needed, and it works by factor —
+// "2K" doubled a 256 px picture to 512, "4K" made it 1024 — at $0.034 a 1K output.
+
+struct NB3Result {
+    var images: [(mime: String, data: Data)] = []
+    var cost: Double = 0
+    var text: String?
+    var modelTurn: [[String: Any]] = []
+    var error: String?
+    var pngs: [Data] { images.filter { $0.mime == "image/png" }.map(\.data) }
+}
+
+/// The mime of picture bytes (PNG, JPEG or WebP), for the meter's input list.
+func pictureMime(_ d: Data) -> String {
+    if d.starts(with: [0xFF, 0xD8]) { return "image/jpeg" }
+    if d.count > 12, d[8...11].elementsEqual("WEBP".utf8) { return "image/webp" }
+    return "image/png"
+}
+
+extension H5GService {
+    /// One /v1/images call with every Nano Banana 3 option, returning every picture it billed. `model` lets
+    /// another Gemini image model use the same path (a continued Restyle on Nano Banana 2.1 or Pro).
+    static func nb3(prompt: String?, inputs: [Data] = [], background: String? = nil, task: String? = nil,
+                    size: String? = nil, aspect: String? = nil, baseImage: Data? = nil, maskImage: Data? = nil,
+                    history: [[String: Any]] = [], thinking: String? = nil, model: String = NB3.id) -> NB3Result {
+        if PaidCalls.disabled { return NB3Result(error: PaidCalls.refusal) }
+        guard let base = baseURL, let url = URL(string: base + "/v1/images") else { return NB3Result(error: "Couldn’t find the AI service URL.") }
+        guard let token else { return NB3Result(error: "Not signed in to Vertex. Use AI → Sign in to Google first.") }
+        var need = NB3.neededCapabilities(background: background != nil, task: task, mask: maskImage != nil,
+                                          customSize: size?.contains("x") == true, history: !history.isEmpty)
+        if model != NB3.id { need.removeFirst(); need.append("image.model.\(model.replacingOccurrences(of: "-", with: "_").replacingOccurrences(of: ".", with: "_"))") }
+        let missing = need.filter { !capabilities().contains($0) }
+        if !missing.isEmpty {
+            return NB3Result(error: "The AI service doesn’t offer this yet (\(missing.joined(separator: ", "))). Ask the maintainer to update it.")
+        }
+        func pic(_ d: Data) -> [String: String] { ["mime": pictureMime(d), "base64": d.base64EncodedString()] }
+        var body: [String: Any] = ["model": model]
+        if let prompt, task != "UPSCALE" { body["prompt"] = prompt }
+        if !inputs.isEmpty { body["input_images"] = inputs.map(pic) }
+        if let baseImage, let maskImage { body["base_image"] = pic(baseImage); body["mask_image"] = ["mime": "image/png", "base64": maskImage.base64EncodedString()] }
+        if let background { body["background"] = background }
+        if let task { body["task"] = task }
+        if let size { body["image_size"] = size }
+        if let aspect { body["aspect_ratio"] = aspect }
+        if !history.isEmpty { body["history"] = history }
+        if let thinking { body["thinking_level"] = thinking }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 600
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        var out = NB3Result(error: "no response")
+        let sem = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            defer { sem.signal() }
+            if let err { out = NB3Result(error: err.localizedDescription); return }
+            guard let data, let http = resp as? HTTPURLResponse else { out = NB3Result(error: "no data"); return }
+            let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            guard http.statusCode == 200, let j else {
+                out = NB3Result(cost: (j?["cost_usd"] as? Double) ?? 0,
+                                error: "AI service HTTP \(http.statusCode): " + String((String(data: data, encoding: .utf8) ?? "").prefix(400)))
+                return
+            }
+            var r = NB3Result(cost: (j["cost_usd"] as? Double) ?? 0, text: j["text"] as? String,
+                              modelTurn: (j["model_turn"] as? [[String: Any]]) ?? [])
+            for im in (j["images"] as? [[String: Any]]) ?? [] {
+                if let b = im["base64"] as? String, let d = Data(base64Encoded: b) { r.images.append(((im["mime"] as? String) ?? "image/png", d)) }
+            }
+            if r.images.isEmpty, let b = j["image_base64"] as? String, let d = Data(base64Encoded: b) { r.images.append(("image/png", d)) }
+            if r.images.isEmpty { r.error = "No picture came back." }
+            out = r
+        }.resume()
+        sem.wait()
+        return out
+    }
+}
+
+/// Where H5GService.image puts the model's whole turn, for a caller that wants to continue the edit.
+final class NBTurnSink: @unchecked Sendable { var result = NB3Result() }
+
+/// An NB3 (or other Gemini image) conversation in the meter's `history` format, for continuing an edit.
+final class NBConversation: @unchecked Sendable {
+    let model: String
+    private(set) var turns: [[String: Any]] = []
+    /// The last picture the model drew, for a continuation too big to send whole (see `next`).
+    private(set) var lastImage: Data?
+    /// What the conversation weighs on the wire: pictures and thought signatures, base64.
+    var wireBytes: Int {
+        turns.reduce(0) { sum, t in sum + ((t["parts"] as? [[String: Any]]) ?? []).reduce(0) { s, p in
+            s + (((p["image"] as? [String: String])?["base64"])?.count ?? 0) + ((p["thought_signature"] as? String)?.count ?? 0)
+        } }
+    }
+    init(model: String) { self.model = model }
+    /// Records one exchange; false when the model sent nothing to continue from.
+    @discardableResult func record(userImages: [Data], prompt: String, result: NB3Result) -> Bool {
+        let modelParts: [[String: Any]] = result.modelTurn.compactMap { part in
+            var p: [String: Any] = [:]
+            if let i = part["image_index"] as? Int {
+                guard result.images.indices.contains(i) else { return nil }
+                p["image"] = ["base64": result.images[i].data.base64EncodedString(), "mime": result.images[i].mime]
+            } else if let t = part["text"] as? String { p["text"] = t } else { return nil }
+            if let s = part["thought_signature"] { p["thought_signature"] = s }
+            return p
+        }
+        guard !modelParts.isEmpty else { return false }
+        if let i = result.modelTurn.compactMap({ $0["image_index"] as? Int }).last, result.images.indices.contains(i) { lastImage = result.images[i].data }
+        let userParts: [[String: Any]] = userImages.map { ["image": ["base64": $0.base64EncodedString(), "mime": pictureMime($0)]] }
+            + (prompt.isEmpty ? [] : [["text": prompt]])
+        turns += [["role": "user", "parts": userParts], ["role": "model", "parts": modelParts]]
+        return true
+    }
+    /// Continue: "now make it red" edits the last result.
+    ///
+    /// Measured 11 Dec 2026: one 2K NB3 picture comes back with an 18.8 MB thought signature, so the original, the
+    /// picture and its signature already weigh 32.7 MB — over Cloud Run's 32 MB request limit (HTTP 413). A
+    /// continuation that big is sent instead as a fresh edit of the last picture, which always fits; it starts
+    /// a new conversation from there.
+    func next(_ prompt: String) -> NB3Result {
+        if wireBytes > NBConversationRules.maxWireBytes, let last = lastImage {
+            navLog("nb continue: conversation is \(wireBytes / 1_000_000) MB — over what the service takes, so this turn edits the last picture afresh")
+            guard let input = nb3InlineBytes(last) else { return NB3Result(error: "The last picture couldn’t be prepared to continue from.") }
+            let r = H5GService.nb3(prompt: prompt, inputs: [input], model: model)
+            if r.error == nil { turns = []; record(userImages: [input], prompt: prompt, result: r) }
+            return r
+        }
+        let r = H5GService.nb3(prompt: prompt, history: turns, model: model)
+        if r.error == nil { record(userImages: [], prompt: prompt, result: r) }
+        return r
+    }
+}
+
+/// Conversations behind Restyle results, by the file each one saved, so a finished result can be continued.
+enum NBConversations {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var byPath: [String: NBConversation] = [:]
+    static func set(_ c: NBConversation, for url: URL) { lock.lock(); byPath[url.standardizedFileURL.path] = c; lock.unlock() }
+    static func get(_ url: URL) -> NBConversation? { lock.lock(); defer { lock.unlock() }; return byPath[url.standardizedFileURL.path] }
+}
+
+/// A picture's bytes as the meter takes them: the file itself when it is a PNG/JPEG/WebP under the 7 MB inline
+/// limit, else re-encoded as PNG (scaled down to fit when even that is too big).
+func nb3InputBytes(_ url: URL) -> Data? {
+    if let d = try? Data(contentsOf: url), d.count <= 7 * 1024 * 1024, ["png", "jpg", "jpeg", "webp"].contains(url.pathExtension.lowercased()) { return d }
+    return loadCGImage(url).flatMap(inlineBytes)
+}
+
+/// Picture bytes under the meter's 7 MB inline limit: as they are, else JPEG when opaque (an NB3 2K PNG is 8-11 MB),
+/// else a PNG scaled down until it fits.
+func nb3InlineBytes(_ data: Data) -> Data? {
+    data.count <= 7 * 1024 * 1024 ? data : loadCGImage(data: data).flatMap(inlineBytes)
+}
+
+private func inlineBytes(_ start: CGImage) -> Data? {
+    let limit = 7 * 1024 * 1024
+    var cg = start
+    if !cgHasTransparency(cg) {
+        let out = NSMutableData()
+        if let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) {
+            CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
+            if CGImageDestinationFinalize(dest), out.length <= limit { return out as Data }
+        }
+    }
+    for _ in 0..<4 {
+        if let d = encodePNG(cg), d.count <= limit { return d }
+        guard let smaller = resampleCG(cg, to: (cg.width * 3 / 4, cg.height * 3 / 4)) else { return nil }
+        cg = smaller
+    }
+    return nil
+}
+
+/// Straight (non-premultiplied) RGBA pixels of a picture at a size, for the PSD writer and mask compositing.
+func straightRGBA(_ cg: CGImage, width: Int, height: Int) -> [UInt8] {
+    var px = [UInt8](repeating: 0, count: width * height * 4)
+    px.withUnsafeMutableBytes { buf in
+        guard let ctx = CGContext(data: buf.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+    }
+    for i in stride(from: 0, to: px.count, by: 4) where px[i + 3] != 0 && px[i + 3] != 255 {
+        let a = Double(px[i + 3])
+        for c in 0..<3 { px[i + c] = UInt8(min(255, (Double(px[i + c]) * 255 / a).rounded())) }
+    }
+    return px
+}
+
+/// Asks before spending on NB3; true to go ahead. Runs on the main thread.
+func confirmNB3(_ title: String, count: Int, perImage: Double, note: String) -> Bool {
+    guard vertexSignedIn() else { DispatchQueue.main.async { promptVertexSignin() }; return false }
+    let a = NSAlert()
+    a.messageText = title
+    a.informativeText = (count == 1 ? String(format: "Estimated cost: ~$%.2f.", perImage)
+                         : String(format: "Estimated cost: ~$%.2f (about $%.2f each).", Double(count) * perImage, perImage))
+        + "\n\n" + note
+    a.addButton(withTitle: "Continue"); a.addButton(withTitle: "Cancel")
+    return a.runModal() == .alertFirstButtonReturn
+}
+
+/// Runs `one` on each picture in the background with progress, a summary of failures and the total spent.
+func runNB3Batch(_ srcs: [URL], label: String, verb: String, _ one: @escaping (URL) -> (saved: [URL], cost: Double, error: String?),
+                 onDone: (([URL]) -> Void)?) {
+    DispatchQueue.main.async { BGJobProgress.shared.start(label, total: srcs.count) }
+    DispatchQueue.global(qos: .userInitiated).async {
+        var outs: [URL] = [], errors: [String] = [], spent = 0.0
+        for src in srcs {
+            defer { DispatchQueue.main.async { BGJobProgress.shared.advance() } }
+            let r = one(src)
+            spent += r.cost; outs += r.saved
+            if let e = r.error { errors.append("\(src.lastPathComponent): \(e)") }
+        }
+        let total = spent
+        DispatchQueue.main.async {
+            BGJobProgress.shared.finish(String(format: "%@: %d of %d · $%.2f", label, srcs.count - errors.count, srcs.count, total))
+            if !errors.isEmpty { showBGSummary(app: label, done: srcs.count - errors.count, total: srcs.count, errors: errors, verb: verb) }
+            if !outs.isEmpty { onDone?(outs) }
+        }
+    }
+}
+
+/// Saves bytes beside a source under a fresh name.
+func saveBeside(_ src: URL, suffix: String, ext: String = "png", _ data: Data) -> URL? {
+    let dst = PathRules.uniqueDest(src.deletingLastPathComponent(), src.deletingPathExtension().lastPathComponent + suffix + "." + ext) {
+        FileManager.default.fileExists(atPath: $0)
+    }
+    return (try? data.write(to: dst, options: .atomic)) != nil ? dst : nil
+}
+
+// --- Upscale (Nano Banana 3): the upscale task, up to 14 pictures a call, transparency kept as it is.
+
+func upscaleImagesNB3(_ srcs: [URL], onDone: (([URL]) -> Void)? = nil) {
+    let imgs = srcs.filter { isImageFile($0) && !PathRules.isOwnOutput($0, suffix: AIUpscaleModel.nb3.outputSuffix) }
+    guard !imgs.isEmpty else { NSSound.beep(); return }
+    guard confirmNB3("Upscale \(imgs.count) image\(imgs.count == 1 ? "" : "s") ×4 with Nano Banana 3?", count: imgs.count,
+                     perImage: NB3.cost(size: "4K"),
+                     note: "Nano Banana 3’s own upscaler: each picture comes back four times larger (up to 4K), with its transparency kept, up to 14 pictures in one call. It redraws at the higher resolution, so compare fine detail and lettering with the original before using it.")
+    else { return }
+    DispatchQueue.main.async { BGJobProgress.shared.start("Upscaling (Nano Banana 3)", total: imgs.count) }
+    DispatchQueue.global(qos: .userInitiated).async {
+        var outs: [URL] = [], errors: [String] = [], spent = 0.0
+        // Up to 14 a call, and under ~24 MB of pictures: Cloud Run takes 32 MB a request.
+        var groups: [[(URL, Data)]] = [], cur: [(URL, Data)] = [], bytes = 0
+        for u in imgs {
+            if let s = imagePixelSize(u), VertexUpscaleRules.isPointless(longEdge: max(s.w, s.h)) {
+                errors.append("\(u.lastPathComponent): already \(s.w)×\(s.h) — about as large as 4K, so it was skipped"); continue
+            }
+            guard let d = nb3InputBytes(u) else { errors.append("\(u.lastPathComponent): can’t read the image"); continue }
+            if !cur.isEmpty, cur.count == NB3.maxInputs || bytes + d.count > 18_000_000 { groups.append(cur); cur = []; bytes = 0 }
+            cur.append((u, d)); bytes += d.count
+        }
+        if !cur.isEmpty { groups.append(cur) }
+        for g in groups {
+            let r = H5GService.nb3(prompt: nil, inputs: g.map(\.1), task: "UPSCALE", size: "4K")
+            spent += r.cost
+            let pngs = r.pngs
+            if let e = r.error { g.forEach { errors.append("\($0.0.lastPathComponent): \(e)") } }
+            else if pngs.count != g.count { g.forEach { errors.append("\($0.0.lastPathComponent): \(pngs.count) pictures came back for \(g.count)") } }
+            else {
+                for ((src, _), png) in zip(g, pngs) {
+                    if let dst = saveBeside(src, suffix: AIUpscaleModel.nb3.outputSuffix, png) {
+                        outs.append(dst)
+                        navLog("nb3 upscale: \(src.lastPathComponent) → \(dst.lastPathComponent) \(pngPixelSize(png).map { "\($0.w)×\($0.h)" } ?? "")")
+                    } else { errors.append("\(src.lastPathComponent): couldn’t save the result") }
+                }
+            }
+            DispatchQueue.main.async { for _ in g { BGJobProgress.shared.advance() } }
+        }
+        let total = spent
+        DispatchQueue.main.async {
+            BGJobProgress.shared.finish(String(format: "Upscaled %d of %d · $%.2f", outs.count, imgs.count, total))
+            if !errors.isEmpty { showBGSummary(app: "Upscale (Nano Banana 3)", done: outs.count, total: imgs.count, errors: errors, verb: "upscaled") }
+            if !outs.isEmpty { onDone?(outs) }
+        }
+    }
+}
+
+// --- One-picture NB3 edits at the picture's own shape, brought back to its exact size.
+
+/// An edit with the source as input, at its own shape (a custom size), resampled back to the source's pixels.
+func nb3EditSameSize(_ src: URL, prompt: String, background: String?, thinking: String? = nil) -> (png: Data?, cost: Double, error: String?) {
+    guard let size = imagePixelSize(src), let input = nb3InputBytes(src) else { return (nil, 0, "Can’t read the image.") }
+    guard let custom = NB3.fitSize(width: size.w, height: size.h) else { return (nil, 0, "Its shape is longer than 8:1, which Nano Banana 3 can’t take.") }
+    let r = H5GService.nb3(prompt: prompt, inputs: [input], background: background, size: custom, thinking: thinking)
+    guard let png = r.pngs.first else { return (nil, r.cost, r.error ?? "No picture came back.") }
+    if let cg = loadCGImage(data: png), (cg.width, cg.height) != (size.w, size.h),
+       let sized = resampleCG(cg, to: size), let d = encodePNG(sized) { return (d, r.cost, nil) }
+    return (png, r.cost, nil)
+}
+
+/// Remove Background (AI): Nano Banana 3's built-in transparency — a real RGBA cut-out of any picture.
+func removeBackgroundNB3(_ srcs: [URL], onDone: (([URL]) -> Void)? = nil) {
+    let imgs = srcs.filter { isImageFile($0) && !PathRules.isOwnOutput($0, suffix: "_nb3_cutout") }
+    guard !imgs.isEmpty, confirmNB3("Remove the background from \(imgs.count) image\(imgs.count == 1 ? "" : "s") with Nano Banana 3?",
+                                    count: imgs.count, perImage: NB3.cost(size: "2K"),
+                                    note: "Returns a transparent PNG, for photos and busy backgrounds a keyer can’t take. It redraws the subject rather than cutting it out, so for finished art on a flat backing Native BG Removal is the exact, free choice.")
+    else { if imgs.isEmpty { NSSound.beep() }; return }
+    runNB3Batch(imgs, label: "Remove Background (Nano Banana 3)", verb: "processed", { src in
+        let r = nb3EditSameSize(src, prompt: NB3.removeBackgroundPrompt, background: "TRANSPARENT")
+        guard let png = r.png else { return ([], r.cost, r.error) }
+        guard let dst = saveBeside(src, suffix: "_nb3_cutout", png) else { return ([], r.cost, "couldn’t save the result") }
+        return ([dst], r.cost, nil)
+    }, onDone: onDone)
+}
+
+/// Remove Heavy Outlines on Nano Banana 3, beside the GPT Image 2.5 version.
+func removeOutlinesNB3(_ srcs: [URL], onDone: (([URL]) -> Void)? = nil) {
+    let imgs = srcs.filter { isImageFile($0) && !PathRules.isOwnOutput($0, suffix: OutlineRemovalRules.suffix) }
+    guard !imgs.isEmpty, confirmNB3("Remove heavy outlines from \(imgs.count) image\(imgs.count == 1 ? "" : "s") with Nano Banana 3?",
+                                    count: imgs.count, perImage: NB3.cost(size: "2K"),
+                                    note: "Repaints the thick dark outline as soft edge lighting and keeps the rest, transparency included. A generative redraw: fine detail can shift. Saved beside the source as <name>\(OutlineRemovalRules.suffix).png.")
+    else { if imgs.isEmpty { NSSound.beep() }; return }
+    runNB3Batch(imgs, label: "Remove Heavy Outlines (Nano Banana 3)", verb: "processed", { src in
+        let r = nb3EditSameSize(src, prompt: NB3.outlinePrompt, background: imageHasTransparency(src) ? "TRANSPARENT" : nil)
+        guard let png = r.png else { return ([], r.cost, r.error) }
+        guard let dst = saveBeside(src, suffix: OutlineRemovalRules.suffix, png) else { return ([], r.cost, "couldn’t save the result") }
+        return ([dst], r.cost, nil)
+    }, onDone: onDone)
+}
+
+/// Split into Layers: one NB3 call — an opaque background plate, then each subject see-through — written as
+/// PNGs in "<name>_layers/" and stacked into "<name>_layers.psd" by Navigator itself (no Photoshop).
+func splitLayersNB3(_ srcs: [URL], subjects: String? = nil, onDone: (([URL]) -> Void)? = nil) {
+    let imgs = srcs.filter { isImageFile($0) }
+    guard !imgs.isEmpty, confirmNB3("Split \(imgs.count) image\(imgs.count == 1 ? "" : "s") into layers with Nano Banana 3?",
+                                    count: imgs.count, perImage: 0.45,
+                                    note: "One call per picture returns a background plate and each subject as its own layer, stacked into a .psd beside it. Each layer is billed as a picture (an 8-layer card cost $0.49). Layers are redrawn, not cut out: one can come back moved or relit, so compare the stack with the original.")
+    else { if imgs.isEmpty { NSSound.beep() }; return }
+    runNB3Batch(imgs, label: "Split into Layers (Nano Banana 3)", verb: "split", { src in nb3SplitLayers(src, subjects: subjects) }, onDone: onDone)
+}
+
+func nb3SplitLayers(_ src: URL, subjects: String?) -> (saved: [URL], cost: Double, error: String?) {
+    guard let size = imagePixelSize(src), let input = nb3InputBytes(src) else { return ([], 0, "Can’t read the image.") }
+    let custom = NB3.fitSize(width: size.w, height: size.h) ?? "2K"
+    let r = H5GService.nb3(prompt: NB3.layersPrompt(subjects: subjects), inputs: [input], size: custom, thinking: "HIGH")
+    let pngs = r.pngs
+    guard pngs.count >= 2 else { return ([], r.cost, r.error ?? "\(pngs.count) picture came back, not a plate and layers. Try again, or name the subjects.") }
+    let names = NB3.layerNames(text: r.text, count: pngs.count)
+    let base = src.deletingPathExtension().lastPathComponent
+    let folder = PathRules.uniqueDest(src.deletingLastPathComponent(), base + "_layers") { FileManager.default.fileExists(atPath: $0) }
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    guard let first = loadCGImage(data: pngs[0]) else { return ([], r.cost, "The layers couldn’t be read.") }
+    let (w, h) = (first.width, first.height)
+    var layers: [PSDWriter.Layer] = []
+    for (i, png) in pngs.enumerated() {
+        let safe = names[i].replacingOccurrences(of: "/", with: "-")
+        try? png.write(to: folder.appendingPathComponent(String(format: "%02d %@.png", i, safe)))
+        if let cg = loadCGImage(data: png) { layers.append(.init(name: names[i], rgba: straightRGBA(cg, width: w, height: h))) }
+    }
+    let psdURL = PathRules.uniqueDest(src.deletingLastPathComponent(), base + "_layers.psd") { FileManager.default.fileExists(atPath: $0) }
+    guard let psd = PSDWriter.build(width: w, height: h, layers: layers), (try? psd.write(to: psdURL)) != nil else {
+        return ([folder], r.cost, "The layers were saved in “\(folder.lastPathComponent)”, but the PSD couldn’t be written.")
+    }
+    navLog("nb3 layers: \(src.lastPathComponent) → \(psdURL.lastPathComponent) (\(layers.count): \(names.joined(separator: ", "))) $\(String(format: "%.4f", r.cost))")
+    return ([psdURL], r.cost, nil)
+}
+
+/// Vectorize: Nano Banana 3's layered SVG — shapes as vector layers and lettering as live text.
+func vectorizeNB3(_ srcs: [URL], onDone: (([URL]) -> Void)? = nil) {
+    let imgs = srcs.filter { isImageFile($0) }
+    guard !imgs.isEmpty, confirmNB3("Vectorize \(imgs.count) image\(imgs.count == 1 ? "" : "s") with Nano Banana 3?",
+                                    count: imgs.count, perImage: NB3.cost(size: "2K"),
+                                    note: "Rebuilds each picture as a layered SVG with its words as live, editable text, plus a PNG preview. Best for logos, lettering and flat graphics.")
+    else { if imgs.isEmpty { NSSound.beep() }; return }
+    runNB3Batch(imgs, label: "Vectorize (Nano Banana 3)", verb: "vectorized", { src in
+        guard let size = imagePixelSize(src), let input = nb3InputBytes(src) else { return ([], 0, "Can’t read the image.") }
+        let r = H5GService.nb3(prompt: "Rebuild this picture as a layered vector image. Keep every shape, colour and word exactly as it is; keep the words as live text.",
+                               inputs: [input], task: "SVG_LAYERING", size: NB3.fitSize(width: size.w, height: size.h) ?? "2K")
+        guard let svg = r.images.first(where: { $0.mime == "image/svg+xml" })?.data else { return ([], r.cost, r.error ?? "No SVG came back.") }
+        var saved: [URL] = []
+        if let s = saveBeside(src, suffix: "", ext: "svg", svg) { saved.append(s) }
+        if let preview = r.pngs.first, let p = saveBeside(src, suffix: "_svg_preview", preview) { saved.append(p) }
+        return (saved, r.cost, saved.isEmpty ? "couldn’t save the SVG" : nil)
+    }, onDone: onDone)
+}
+
+/// Edit Region: only the painted part changes. The mask edit runs at up to 2048 px; the result is pasted back
+/// into the full-size original through the (softened) mask, so every unpainted pixel stays exactly as it was.
+func nb3MaskEdit(_ src: URL, mask: CGImage, prompt: String) -> (saved: URL?, cost: Double, error: String?) {
+    guard let orig = loadCGImage(src) else { return (nil, 0, "Can’t read the image.") }
+    let (W, H) = (orig.width, orig.height)
+    let scale = min(1, 2048.0 / Double(max(W, H)))
+    let (w, h) = (max(1, Int(Double(W) * scale)), max(1, Int(Double(H) * scale)))
+    // The base must be opaque: a see-through picture is edited on grey and keeps its own alpha.
+    guard let baseCG = compositeOnColor(resampleCG(orig, to: (w, h)) ?? orig, CGColor(gray: 0.5, alpha: 1)),
+          let basePNG = encodePNG(baseCG), let maskSmall = resampleCG(mask, to: (w, h)) else { return (nil, 0, "Couldn’t prepare the picture.") }
+    // White where painted, black elsewhere, opaque.
+    var mpx = straightRGBA(maskSmall, width: w, height: h)
+    for i in stride(from: 0, to: mpx.count, by: 4) { let v: UInt8 = mpx[i + 3] > 127 ? 255 : 0; mpx[i] = v; mpx[i + 1] = v; mpx[i + 2] = v; mpx[i + 3] = 255 }
+    guard let maskPNG = pngFromRGBA(mpx, width: w, height: h) else { return (nil, 0, "Couldn’t prepare the mask.") }
+    let r = H5GService.nb3(prompt: prompt, baseImage: basePNG, maskImage: maskPNG)
+    guard let png = r.pngs.first, let edited = loadCGImage(data: png) else { return (nil, r.cost, r.error ?? "No picture came back.") }
+    // Paste back at full size through a softened mask.
+    var o = straightRGBA(orig, width: W, height: H)
+    let e = straightRGBA(edited, width: W, height: H)
+    let m = straightRGBA(mask, width: W, height: H)
+    for i in stride(from: 0, to: o.count, by: 4) {
+        let a = Double(m[i + 3]) / 255
+        guard a > 0 else { continue }
+        for c in 0..<3 { o[i + c] = UInt8((Double(e[i + c]) * a + Double(o[i + c]) * (1 - a)).rounded()) }
+    }
+    guard let out = pngFromRGBA(o, width: W, height: H), let dst = saveBeside(src, suffix: "_edited", out) else { return (nil, r.cost, "Couldn’t save the result.") }
+    navLog("nb3 mask edit: \(src.lastPathComponent) → \(dst.lastPathComponent) $\(String(format: "%.4f", r.cost))")
+    return (dst, r.cost, nil)
+}
+
+/// PNG from straight RGBA.
+func pngFromRGBA(_ px: [UInt8], width: Int, height: Int) -> Data? {
+    var p = px
+    for i in stride(from: 0, to: p.count, by: 4) where p[i + 3] != 255 {
+        let a = Double(p[i + 3]) / 255; for c in 0..<3 { p[i + c] = UInt8((Double(p[i + c]) * a).rounded()) }
+    }
+    return p.withUnsafeMutableBytes { buf -> Data? in
+        guard let ctx = CGContext(data: buf.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let cg = ctx.makeImage() else { return nil }
+        return encodePNG(cg)
+    }
+}
+
+/// The Edit Region window: paint over what should change, say how, Apply.
+final class MaskPaintView: NSView {
+    let image: NSImage
+    let pixelSize: (w: Int, h: Int)
+    var brush: CGFloat = 40   // in picture pixels
+    private(set) var mask: CGContext
+    init(image: NSImage, pixelSize: (w: Int, h: Int)) {
+        self.image = image; self.pixelSize = pixelSize
+        mask = CGContext(data: nil, width: pixelSize.w, height: pixelSize.h, bitsPerComponent: 8, bytesPerRow: 0,
+                         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        super.init(frame: .zero)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    var imageRect: NSRect {
+        let s = min(bounds.width / CGFloat(pixelSize.w), bounds.height / CGFloat(pixelSize.h))
+        let w = CGFloat(pixelSize.w) * s, h = CGFloat(pixelSize.h) * s
+        return NSRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.windowBackgroundColor.setFill(); bounds.fill()
+        image.draw(in: imageRect)
+        if let m = mask.makeImage(), let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState(); ctx.setAlpha(0.45); ctx.draw(m, in: imageRect); ctx.restoreGState()
+        }
+    }
+    private func paint(_ e: NSEvent) {
+        let p = convert(e.locationInWindow, from: nil), r = imageRect
+        let x = (p.x - r.minX) / r.width * CGFloat(pixelSize.w), y = (p.y - r.minY) / r.height * CGFloat(pixelSize.h)
+        mask.setFillColor(NSColor.systemPink.cgColor)
+        mask.fillEllipse(in: CGRect(x: x - brush / 2, y: y - brush / 2, width: brush, height: brush))
+        needsDisplay = true
+    }
+    override func mouseDown(with e: NSEvent) { paint(e) }
+    override func mouseDragged(with e: NSEvent) { paint(e) }
+    func clear() { mask.clear(CGRect(x: 0, y: 0, width: pixelSize.w, height: pixelSize.h)); needsDisplay = true }
+    var hasPaint: Bool {
+        guard let d = mask.data else { return false }
+        let p = d.bindMemory(to: UInt8.self, capacity: mask.bytesPerRow * pixelSize.h)
+        for y in stride(from: 0, to: pixelSize.h, by: 4) { for x in stride(from: 0, to: pixelSize.w, by: 4) where p[y * mask.bytesPerRow + x * 4 + 3] != 0 { return true } }
+        return false
+    }
+}
+
+enum EditRegionController {
+    nonisolated(unsafe) private static var windows: [NSWindow] = []
+    static func show(_ src: URL, onDone: (([URL]) -> Void)? = nil) {
+        guard let img = NSImage(contentsOf: src), let size = imagePixelSize(src) else { NSSound.beep(); return }
+        let paint = MaskPaintView(image: img, pixelSize: size)
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 720), styleMask: [.titled, .closable, .resizable],
+                         backing: .buffered, defer: false)
+        w.title = "Edit Region — \(src.lastPathComponent)"
+        w.isReleasedWhenClosed = false
+        let prompt = NSTextField(string: ""); prompt.placeholderString = "What should the painted part become? e.g. make the gem red"
+        let brush = NSSlider(value: 40, minValue: 5, maxValue: 300, target: nil, action: nil)
+        let note = NSTextField(labelWithString: String(format: "Paint over what should change. Everything else stays exactly as it is. ~$%.2f, Nano Banana 3.", NB3.cost(size: "2K")))
+        note.textColor = .secondaryLabelColor
+        let clear = NSButton(title: "Clear", target: nil, action: nil)
+        let apply = NSButton(title: "Apply", target: nil, action: nil); apply.keyEquivalent = "\r"
+        let row = NSStackView(views: [NSTextField(labelWithString: "Brush"), brush, clear, NSView(), apply]); row.orientation = .horizontal
+        let stack = NSStackView(views: [paint, prompt, row, note]); stack.orientation = .vertical; stack.alignment = .leading
+        stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        for v in [paint, prompt, row] { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true }
+        paint.heightAnchor.constraint(greaterThanOrEqualToConstant: 400).isActive = true
+        w.contentView = stack
+        let handler = EditRegionHandler(src: src, paint: paint, prompt: prompt, brush: brush, apply: apply, window: w, onDone: onDone)
+        brush.target = handler; brush.action = #selector(EditRegionHandler.brushChanged)
+        clear.target = handler; clear.action = #selector(EditRegionHandler.clear)
+        apply.target = handler; apply.action = #selector(EditRegionHandler.apply)
+        objc_setAssociatedObject(w, "handler", handler, .OBJC_ASSOCIATION_RETAIN)
+        windows.append(w)
+        w.center(); w.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+final class EditRegionHandler: NSObject {
+    let src: URL, paint: MaskPaintView, prompt: NSTextField, brush: NSSlider, applyButton: NSButton, window: NSWindow
+    let onDone: (([URL]) -> Void)?
+    init(src: URL, paint: MaskPaintView, prompt: NSTextField, brush: NSSlider, apply: NSButton, window: NSWindow, onDone: (([URL]) -> Void)?) {
+        self.src = src; self.paint = paint; self.prompt = prompt; self.brush = brush; self.applyButton = apply; self.window = window; self.onDone = onDone
+    }
+    @objc func brushChanged() { paint.brush = CGFloat(brush.doubleValue) }
+    @objc func clear() { paint.clear() }
+    @objc func apply() {
+        let text = prompt.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, paint.hasPaint, let mask = paint.mask.makeImage() else { NSSound.beep(); return }
+        guard vertexSignedIn() else { promptVertexSignin(); return }
+        applyButton.isEnabled = false; applyButton.title = "Working…"
+        let src = self.src
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = nb3MaskEdit(src, mask: mask, prompt: text)
+            DispatchQueue.main.async {
+                self.applyButton.isEnabled = true; self.applyButton.title = "Apply"
+                if let s = r.saved {
+                    BGJobProgress.shared.finish(String(format: "Edited %@ · $%.2f", src.lastPathComponent, r.cost))
+                    self.onDone?([s]); self.window.close()
+                } else { reportFileError("Edit Region didn’t finish", r.error ?? "No picture came back.", permissionHint: false) }
+            }
+        }
+    }
+}
+
+/// Edit a Layer: one pixel layer of a PSD repainted by Nano Banana 3, through Photoshop (Navigator can't rewrite
+/// a PSD's layers itself without losing effects and masks). Saved as "<name>.nb3-v2.psd" (v3, v4…) beside it.
+func editPSDLayerNB3(_ psd: URL, onDone: (([URL]) -> Void)? = nil) {
+    guard PhotoshopIcon.url != nil else { reportFileError("Photoshop isn’t installed", "Edit a Layer uses Photoshop to read and write the PSD."); return }
+    guard vertexSignedIn() else { promptVertexSignin(); return }
+    BGJobProgress.shared.start("Reading layers of \(psd.lastPathComponent)", total: 1)
+    DispatchQueue.global(qos: .userInitiated).async {
+        let list = runPhotoshopScript(resource: "NavigatorPSDLayer", arguments: ["list", psd.path])
+        let layers = PSDLayerRules.parseList(list.message)
+        DispatchQueue.main.async {
+            BGJobProgress.shared.finish("")
+            guard list.ok, !layers.isEmpty else {
+                if list.ok { reportFileError("No pixel layers to edit", "\(psd.lastPathComponent) has no ordinary pixel layers (text and smart-object layers are edited in Photoshop).", permissionHint: false) }
+                return
+            }
+            let a = NSAlert()
+            a.messageText = "Edit a layer of \(psd.lastPathComponent) with Nano Banana 3"
+            a.informativeText = String(format: "Only that layer is repainted; every other layer stays as it is. The original is never overwritten: the result is saved as %@. ~$%.2f.",
+                                       PSDLayerRules.nextName(psd, exists: { FileManager.default.fileExists(atPath: $0) }).lastPathComponent, NB3.cost(size: "2K"))
+            let pick = NSPopUpButton(frame: NSRect(x: 0, y: 30, width: 380, height: 26))
+            pick.addItems(withTitles: layers.map(\.name))
+            let say = NSTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 24)); say.placeholderString = "What to change, e.g. make the helmet gold"
+            let box = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 58)); box.addSubview(pick); box.addSubview(say)
+            a.accessoryView = box; a.window.initialFirstResponder = say
+            a.addButton(withTitle: "Edit Layer"); a.addButton(withTitle: "Cancel")
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+            let layer = layers[max(0, pick.indexOfSelectedItem)], prompt = say.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !prompt.isEmpty else { NSSound.beep(); return }
+            runNB3Batch([psd], label: "Edit a Layer (Nano Banana 3)", verb: "edited", { _ in
+                let r = nb3EditPSDLayer(psd, layerID: layer.id, layerName: layer.name, prompt: prompt)
+                return (r.saved.map { [$0] } ?? [], r.cost, r.error)
+            }, onDone: onDone)
+        }
+    }
+}
+
+func nb3EditPSDLayer(_ psd: URL, layerID: String, layerName: String, prompt: String) -> (saved: URL?, cost: Double, error: String?) {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("navigator-psdlayer-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let layerPNG = tmp.appendingPathComponent("layer.png"), flatPNG = tmp.appendingPathComponent("flat.png"), newPNG = tmp.appendingPathComponent("new.png")
+    let ex = runPhotoshopScript(resource: "NavigatorPSDLayer", arguments: ["export", psd.path, layerID, layerPNG.path, flatPNG.path], reportError: false)
+    guard ex.ok else { return (nil, 0, "Photoshop couldn’t export the layer: \(ex.message)") }
+    guard let size = imagePixelSize(layerPNG), let layerData = nb3InputBytes(layerPNG), let flatData = nb3InputBytes(flatPNG) else {
+        return (nil, 0, "The exported layer couldn’t be read.")
+    }
+    let ask = "The first picture is one layer (“\(layerName)”) of the second picture, the whole artwork. Repaint ONLY that layer: \(prompt). "
+        + "Keep it the same size, in the same place, with a transparent background around it, matching the artwork’s style and lighting. Return just the layer."
+    let r = H5GService.nb3(prompt: ask, inputs: [layerData, flatData], background: "TRANSPARENT",
+                           size: NB3.fitSize(width: size.w, height: size.h) ?? "2K")
+    guard let png = r.pngs.first, let cg = loadCGImage(data: png) else { return (nil, r.cost, r.error ?? "No picture came back.") }
+    let sized = (cg.width, cg.height) == (size.w, size.h) ? cg : (resampleCG(cg, to: size) ?? cg)
+    guard let data = encodePNG(sized), (try? data.write(to: newPNG)) != nil else { return (nil, r.cost, "Couldn’t keep the new layer.") }
+    let out = PSDLayerRules.nextName(psd, exists: { FileManager.default.fileExists(atPath: $0) })
+    let rep = runPhotoshopScript(resource: "NavigatorPSDLayer", arguments: ["replace", psd.path, layerID, newPNG.path, out.path], reportError: false)
+    guard rep.ok, FileManager.default.fileExists(atPath: out.path) else { return (nil, r.cost, "Photoshop couldn’t write the new PSD: \(rep.message)") }
+    navLog("nb3 psd layer: \(psd.lastPathComponent) [\(layerName)] → \(out.lastPathComponent) $\(String(format: "%.4f", r.cost))")
+    return (out, r.cost, nil)
+}
+
+/// The Nano Banana 3 tools, in every image menu.
+@ViewBuilder func nb3Menu(_ urls: [URL], onDone: @escaping ([URL]) -> Void) -> some View {
+    let imgs = urls.filter { isImageFile($0) }
+    let psds = urls.filter { ["psd", "psb"].contains($0.pathExtension.lowercased()) }
+    if psds.count == 1, PhotoshopIcon.image != nil {
+        Button { editPSDLayerNB3(psds[0], onDone: onDone) } label: { serviceLabel("Edit a Layer (Nano Banana 3)…", ServiceIcon.vertex) }
+    }
+    if !imgs.isEmpty {
+        Menu {
+            Button { removeBackgroundNB3(imgs, onDone: onDone) } label: { Label("Remove Background (AI)", systemImage: "scissors") }
+            Button { splitLayersNB3(imgs, onDone: onDone) } label: { Label("Split into Layers → PSD", systemImage: "square.3.layers.3d") }
+            Button { vectorizeNB3(imgs, onDone: onDone) } label: { Label("Vectorize (layered SVG)", systemImage: "scribble.variable") }
+            if imgs.count == 1 {
+                Button { EditRegionController.show(imgs[0], onDone: onDone) } label: { Label("Edit Region…", systemImage: "paintbrush") }
+            }
+            Button { removeOutlinesNB3(imgs, onDone: onDone) } label: { Label("Remove Heavy Outlines", systemImage: "pencil.slash") }
+        } label: { serviceLabel(imgs.count == 1 ? "Nano Banana 3 (AI)" : "Nano Banana 3 (AI) (\(imgs.count) images)", ServiceIcon.vertex) }
+    }
 }
 
 // MARK: - Remove Heavy Outlines (GPT Image 2.5)
@@ -12274,6 +12881,9 @@ func fileContextMenu(model: AppModel, browser: Browser, ids: Set<FileItem.ID>) -
                 removeOutlinesMenuItem(browser.items.filter { ids.contains($0.id) && !$0.isDirectory }.map(\.url)) { outs in
                     browser.refreshAndReveal(outs)
                 }
+                nb3Menu(browser.items.filter { ids.contains($0.id) && !$0.isDirectory }.map(\.url)) { outs in
+                    browser.refreshAndReveal(outs)
+                }
                 let layerCount = browser.items.filter { ids.contains($0.id) && !$0.isDirectory && isImageFile($0.url) }.count
                 Button { browser.layerize(ids) } label: {
                     serviceLabel(layerCount == 1 ? "Layerize (AI)…" : "Layerize (AI)… (\(layerCount) images)",
@@ -15678,6 +16288,7 @@ struct ImageViewerView: View {
                 })
                 restyleMenuItem([u]) { out in revealNewImage(out) }
                 removeOutlinesMenuItem([u]) { outs in if let o = outs.first { revealNewImage(o) } }
+                nb3Menu([u]) { outs in if let o = outs.first { revealNewImage(o) } }
                 // Layerize belongs here for the same reason Restyle does: this viewer is where you
                 // actually look at an image and decide what to do with it, and it was the one AI
                 // surface that could only be reached by going back to the file list. Same call the
@@ -18910,8 +19521,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let soft = url.host == "nativebg-soft"
             folders.forEach { batchNativeBGRemovalFolder($0, soft: soft) }
             if !images.isEmpty { nativeBGRemovalForImages(images, soft: soft) }
-        case "upscale-vertex", "upscale-gpt25":
-            let model: AIUpscaleModel = url.host == "upscale-gpt25" ? .gpt25 : .pro
+        case "nb3-cutout": if !images.isEmpty { removeBackgroundNB3(images) }
+        case "nb3-layers": if !images.isEmpty { splitLayersNB3(images) }
+        case "nb3-svg": if !images.isEmpty { vectorizeNB3(images) }
+        case "nb3-outline": if !images.isEmpty { removeOutlinesNB3(images) }
+        case "nb3-region": if let u = images.first { DispatchQueue.main.async { EditRegionController.show(u) } }
+        case "nb3-psdlayer":
+            if let p = psds.first { DispatchQueue.main.async { editPSDLayerNB3(p) } }
+        case "upscale-vertex", "upscale-gpt25", "upscale-nb3":
+            let model: AIUpscaleModel = url.host == "upscale-gpt25" ? .gpt25 : url.host == "upscale-nb3" ? .nb3 : .pro
             folders.forEach { batchUpscaleFolderAI($0, model: model) }
             if !images.isEmpty { upscaleImagesAI(images, model: model) }
         // Upscalers are addressed by INDEX into `upscaleOptions` rather than by a name
@@ -20413,7 +21031,7 @@ enum H5GService {
     /// swapping the order of the same two images and observing which one the output
     /// kept as its subject.
     static func image(prompt: String, modelID: String, inputPNGs: [Data],
-                      aspect: String?, size: String?) -> (png: Data?, cost: Double?, error: String?) {
+                      aspect: String?, size: String?, turn: NBTurnSink? = nil, background: String? = nil) -> (png: Data?, cost: Double?, error: String?) {
         if PaidCalls.disabled { return (nil, nil, PaidCalls.refusal) }
         guard let base = baseURL else { return (nil, nil, "Couldn’t find the AI service URL.") }
         guard let token else {
@@ -20424,7 +21042,14 @@ enum H5GService {
            !GeneratedSizeRules.supportsNanoBanana21HighThinking(capabilities()) {
             return (nil, nil, "The AI service needs Nano Banana 2.1 with high thinking support. Ask the maintainer to deploy it.")
         }
+        if modelID == NB3.id, !capabilities().contains("image.model.gemini_nano_banana_3") {
+            return (nil, nil, "The AI service doesn’t offer Nano Banana 3 yet. Ask the maintainer to deploy service 1.6.0 or later.")
+        }
         var body: [String: Any] = ["prompt": prompt, "model": modelID]
+        if let background {
+            guard capabilities().contains("image.background") else { return (nil, nil, "The AI service can’t make transparent pictures yet (image.background). Ask the maintainer to update it.") }
+            body["background"] = background
+        }
         if !inputPNGs.isEmpty {
             // "base64", not "data" — the service checks im?.base64 (matches client.mjs's
             // own { base64, mime } shape). Sending "data" silently drops every input
@@ -20468,6 +21093,14 @@ enum H5GService {
                 out = (nil, nil, "unexpected response: " + String(text.prefix(300))); return
             }
             out = (png, j["cost_usd"] as? Double, nil)
+            if let turn {
+                var r = NB3Result(cost: (j["cost_usd"] as? Double) ?? 0, text: j["text"] as? String,
+                                  modelTurn: (j["model_turn"] as? [[String: Any]]) ?? [])
+                for im in (j["images"] as? [[String: Any]]) ?? [] {
+                    if let b = im["base64"] as? String, let d = Data(base64Encoded: b) { r.images.append(((im["mime"] as? String) ?? "image/png", d)) }
+                }
+                turn.result = r
+            }
         }.resume()
         sem.wait()
         return out
@@ -20734,7 +21367,9 @@ struct NanoBananaModel: Identifiable, Hashable {
     let flag: String, id: String, name: String, note: String
     static let all = [
         NanoBananaModel(flag: "nb2.1", id: GeneratedSizeRules.nanoBanana21, name: "Nano Banana 2.1",
-                        note: "Default. Newest; high thinking, 2K or 4K."),
+                        note: "Restyle's default: the strongest at stylization (model card, Dec 2026)."),
+        NanoBananaModel(flag: NB3.flag, id: NB3.id, name: NB3.name,
+                        note: "Newest: transparency, precise edits, character consistency. GDD to Assets' default."),
         NanoBananaModel(flag: "nb2", id: "gemini-3.1-flash-image", name: "Nano Banana 2",
                         note: "The previous default."),
         NanoBananaModel(flag: "nb-lite", id: "gemini-3.1-flash-lite-image", name: "Nano Banana 2 Lite",
@@ -20852,9 +21487,15 @@ func runRestyle(source: URL, prompt: String, modelFlag: String, aspect: String, 
         inputs.append(payload)
     }
     if let styleReferencePNG { inputs.append(styleReferencePNG) }
+    let sink = NBTurnSink()
     let r = H5GService.image(prompt: prompt, modelID: model.id, inputPNGs: inputs,
-                            aspect: effectiveAspect, size: size)
+                            aspect: effectiveAspect, size: size, turn: sink)
     guard var out = r.png else { return (nil, nil, r.error ?? "Restyle failed.") }
+    // Kept so the result can be continued ("now make it red"), unless padding was cropped off it.
+    let conversation: NBConversation? = cropBack == nil ? {
+        let c = NBConversation(model: model.id)
+        return c.record(userImages: inputs, prompt: prompt, result: sink.result) ? c : nil
+    }() : nil
     // Crop the padding back off, scaled to whatever resolution the model returned. This is a
     // crop, never a resize, so it costs no sharpness.
     if let cb = cropBack, let cg = loadCGImage(data: out) {
@@ -20876,6 +21517,7 @@ func runRestyle(source: URL, prompt: String, modelFlag: String, aspect: String, 
         do { try out.write(to: dest) }
         catch { return (nil, r.cost, "Couldn’t save the result: \(error.localizedDescription)") }
     }
+    if let conversation { NBConversations.set(conversation, for: dest) }
     return (dest, r.cost, nil)
 }
 
@@ -20949,6 +21591,8 @@ struct RestyleSheet: View {
     // conservative starting default, not a measured safe maximum. Per-item transient
     // retry (503/429) already absorbs occasional contention either way.
     @State private var parallelism = 4
+    @State private var continueText = ""
+    @State private var continuing = false
 
     init(sources: [URL], onFinished: @escaping (URL) -> Void, onClose: @escaping () -> Void) {
         let list = sources.map { RestyleItem(url: $0) }
@@ -21134,6 +21778,15 @@ struct RestyleSheet: View {
                          + (item.attempts > 1 ? " · attempt \(item.attempts)" : ""))
                         .font(.caption2).foregroundStyle(.green)
                         .fixedSize(horizontal: false, vertical: true).lineLimit(2)
+                    // Continue editing the result in the same conversation (2.29.16).
+                    if NBConversations.get(out) != nil {
+                        TextField("Continue: e.g. now make it red", text: $continueText)
+                            .textFieldStyle(.roundedBorder).font(.caption)
+                            .onSubmit { continueEdit(item, from: out) }
+                        Button(continuing ? "Working…" : "Continue Editing") { continueEdit(item, from: out) }
+                            .disabled(continuing || continueText.trimmingCharacters(in: .whitespaces).isEmpty || anyRunning)
+                            .help("Edits this result again, keeping the conversation, so the model remembers what it drew")
+                    }
                 }
             } else {
                 Text("Drop images above to build a batch.")
@@ -21586,6 +22239,28 @@ struct RestyleSheet: View {
         return last
     }
 
+    /// Continue editing a finished result: one more turn of the same conversation, saved as a new file.
+    private func continueEdit(_ item: RestyleItem, from out: URL) {
+        let text = continueText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, let conv = NBConversations.get(out) else { return }
+        continuing = true; failure = ""
+        let src = item.url
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = conv.next(text)
+            let saved = r.pngs.first.flatMap { saveBeside(src, suffix: "_restyled", $0) }
+            if let saved { NBConversations.set(conv, for: saved) }
+            DispatchQueue.main.async {
+                continuing = false
+                navLog("restyle continue $\(String(format: "%.4f", r.cost)): \(text) -> \(saved?.lastPathComponent ?? "nothing")")
+                guard let saved, let i = items.firstIndex(where: { $0.url == src }) else { failure = r.error ?? "No picture came back."; return }
+                items[i].attempts += 1
+                items[i].state = .done(saved)
+                continueText = ""
+                onFinished(saved)
+            }
+        }
+    }
+
     /// Restyle — or, if this item already finished, re-run it. A re-run is the same code
     /// path deliberately: the only difference is that the previous result's file is left
     /// alone (uniqueDest gives the new one "_restyled 2.png"), so nothing you already
@@ -21785,6 +22460,63 @@ if CommandLine.arguments.contains("--service-info") {
         exit(0)
     }
     app.run()
+}
+
+// Nano Banana 3, headless (PAID; for checking each feature end to end):
+//   Navigator --nb3 upscale|cutout|outline|layers|svg <image>...
+//   Navigator --nb3 region <image> <mask.png> "<prompt>"     (mask: painted = opaque)
+//   Navigator --nb3 continue <image> "<first prompt>" "<second prompt>"
+//   Navigator --nb3 psdlayer <file.psd> <layer name> "<prompt>"
+if let flag = CommandLine.arguments.firstIndex(of: "--nb3"), flag + 2 < CommandLine.arguments.count {
+    let args = Array(CommandLine.arguments[(flag + 1)...]), action = args[0], files = args.dropFirst().map { URL(fileURLWithPath: $0) }
+    func report(_ saved: [URL], _ cost: Double, _ error: String?) {
+        saved.forEach { print("saved", $0.path) }
+        print(String(format: "cost $%.4f", cost)); if let error { print("error:", error) }
+    }
+    switch action {
+    case "upscale":
+        let groups = NB3.batches(files.compactMap { u in nb3InputBytes(u).map { (u, $0) } })
+        for g in groups {
+            let r = H5GService.nb3(prompt: nil, inputs: g.map(\.1), task: "UPSCALE", size: "4K")
+            report(zip(g, r.pngs).compactMap { saveBeside($0.0, suffix: AIUpscaleModel.nb3.outputSuffix, $1) }, r.cost, r.error)
+        }
+    case "cutout", "outline":
+        for f in files {
+            let r = nb3EditSameSize(f, prompt: action == "cutout" ? NB3.removeBackgroundPrompt : NB3.outlinePrompt,
+                                    background: action == "cutout" || imageHasTransparency(f) ? "TRANSPARENT" : nil)
+            report(r.png.flatMap { saveBeside(f, suffix: action == "cutout" ? "_nb3_cutout" : OutlineRemovalRules.suffix, $0) }.map { [$0] } ?? [], r.cost, r.error)
+        }
+    case "layers":
+        for f in files { let r = nb3SplitLayers(f, subjects: nil); report(r.saved, r.cost, r.error) }
+    case "svg":
+        for f in files {
+            guard let s = imagePixelSize(f), let d = nb3InputBytes(f) else { continue }
+            let r = H5GService.nb3(prompt: "Rebuild this picture as a layered vector image. Keep every shape, colour and word exactly as it is; keep the words as live text.",
+                                   inputs: [d], task: "SVG_LAYERING", size: NB3.fitSize(width: s.w, height: s.h) ?? "2K")
+            let svg = r.images.first(where: { $0.mime == "image/svg+xml" }).flatMap { saveBeside(f, suffix: "", ext: "svg", $0.data) }
+            report(svg.map { [$0] } ?? [], r.cost, r.error ?? (svg == nil ? "no SVG" : nil))
+        }
+    case "region":
+        if files.count >= 2, let m = loadCGImage(files[1]) { let r = nb3MaskEdit(files[0], mask: m, prompt: args.count > 3 ? args[3] : "make it red"); report(r.saved.map { [$0] } ?? [], r.cost, r.error) }
+    case "continue":
+        if let f = files.first, let d = nb3InputBytes(f), args.count > 3 {
+            let conv = NBConversation(model: NB3.id)
+            let first = H5GService.nb3(prompt: args[2], inputs: [d])
+            conv.record(userImages: [d], prompt: args[2], result: first)
+            let second = conv.next(args[3])
+            report([first.pngs.first.flatMap { saveBeside(f, suffix: "_turn1", $0) }, second.pngs.first.flatMap { saveBeside(f, suffix: "_turn2", $0) }].compactMap { $0 },
+                   first.cost + second.cost, first.error ?? second.error)
+        }
+    case "psdlayer":
+        if let p = files.first, args.count > 3 {
+            let list = PSDLayerRules.parseList(runPhotoshopScript(resource: "NavigatorPSDLayer", arguments: ["list", p.path], reportError: false).message)
+            if let l = list.first(where: { $0.name == args[2] || $0.name.hasSuffix(" / " + args[2]) }) {
+                let r = nb3EditPSDLayer(p, layerID: l.id, layerName: l.name, prompt: args[3]); report(r.saved.map { [$0] } ?? [], r.cost, r.error)
+            } else { print("layers:", list.map(\.name)) }
+        }
+    default: print("unknown action \(action)")
+    }
+    exit(0)
 }
 
 // Native BG Removal, headless:  Navigator --native-bg [--soft | --match <original>] <image or folder>...
@@ -24932,7 +25664,7 @@ func pngPixelSize(_ data: Data) -> (w: Int, h: Int)? {
 }
 
 func nbEstimatedCost(size: String, modelFlag: String) -> Double {
-    if modelFlag == "nb2.1" {
+    if modelFlag == "nb2.1" || modelFlag == NB3.flag {
         // Google's published per-image price; HIGH thinking adds a little at the text rate.
         return size == "4K" ? 0.1134 : 0.0504
     }
@@ -25581,7 +26313,7 @@ final class GDDToAssetsRun: ObservableObject {
         set { keyingCount = max(0, keyingCount + (newValue ? 1 : -1)) }
     }
     /// Nano Banana 2.1 by default (high thinking, 2K floor). NB2 and Pro stay selectable.
-    @Published var modelFlag = "nb2.1"
+    @Published var modelFlag = NB3.flag   // Nano Banana 3 since 2.29.16: symbols come back transparent
 
     /// Bumped whenever the inputs change. A planning answer that arrives after the
     /// user has switched document or theme belongs to a game that is no longer on
@@ -26441,6 +27173,11 @@ final class GDDToAssetsRun: ObservableObject {
     /// everything that was paid for on disk.
     /// Drops to one worker for the rest of a run once the service has pushed back.
     private let widthLock = NSLock()
+    /// Nano Banana 3's own transparent symbols, by the on-backing picture the checks were given.
+    private let alphaLock = NSLock()
+    private var nativeAlpha: [Data: Data] = [:]
+    fileprivate func keepNativeAlpha(_ onBacking: Data, _ alpha: Data) { alphaLock.lock(); nativeAlpha[onBacking] = alpha; alphaLock.unlock() }
+    fileprivate func takeNativeAlpha(_ onBacking: Data) -> Data? { alphaLock.lock(); defer { alphaLock.unlock() }; return nativeAlpha.removeValue(forKey: onBacking) }
     private var _parallelWidth = ImageRequestPolicy.concurrency
     /// Consecutive successes since the pool was last narrowed.
     private var _cleanRun = 0
@@ -26457,11 +27194,11 @@ final class GDDToAssetsRun: ObservableObject {
     /// transport failure, and those are deliberately not retried: the image may already
     /// have been generated and metered, so a blind replay would pay for it twice.
     private func request(_ job: AssetJob, prompt: String, inputs: [Data],
-                         model: String, size: String) -> (png: Data?, cost: Double, error: String?) {
+                         model: String, size: String, background: String? = nil) -> (png: Data?, cost: Double, error: String?) {
         var cost = 0.0
         for attempt in 1...ImageRequestPolicy.maxAttempts {
             let r = H5GService.image(prompt: prompt, modelID: model, inputPNGs: inputs,
-                                     aspect: job.aspect, size: size)
+                                     aspect: job.aspect, size: size, background: background)
             cost += r.cost ?? 0
             if r.png != nil {
                 // Widen again after a run of clean results, so a single blip early in a
@@ -26514,16 +27251,16 @@ final class GDDToAssetsRun: ObservableObject {
 
     /// One image at the size its job asks for: a short answer is asked for again at 4K and
     /// scaled back (see generateOne).
-    private func sizedRequest(_ job: AssetJob, prompt: String, inputs: [Data], model: String)
+    private func sizedRequest(_ job: AssetJob, prompt: String, inputs: [Data], model: String, background: String? = nil)
         -> (png: Data?, cost: Double, error: String?, escalations: Int) {
-        var r = request(job, prompt: prompt, inputs: inputs, model: model, size: job.size)
+        var r = request(job, prompt: prompt, inputs: inputs, model: model, size: job.size, background: background)
         var tries = 0
         // A model with no 4K cannot be escalated: asking again only pays for the same image.
         while tries < 2, GeneratedSizeRules.sizes(model: model).contains("4K"), let png = r.png, let d = pngPixelSize(png),
               GeneratedSizeRules.isUndersized(longEdge: max(d.w, d.h), requested: job.size) {
             tries += 1
             navLog("gdd image: \(job.id) came back \(d.w)x\(d.h) for \(job.size) — asking again at 4K")
-            let again = request(job, prompt: prompt, inputs: inputs, model: model, size: "4K")
+            let again = request(job, prompt: prompt, inputs: inputs, model: model, size: "4K", background: background)
             r.cost += again.cost
             guard let p2 = again.png, let d2 = pngPixelSize(p2),
                   max(d2.w, d2.h) > max(d.w, d.h) else { continue }
@@ -28495,10 +29232,17 @@ final class GDDToAssetsRun: ObservableObject {
         // background came back 896x1200 once, and the first version of this skipped it.
         // A redraw below goes through here as well.
         var escalations = 0
+        // Nano Banana 3 draws a plain symbol transparent itself (2.29.16): no backing to key off. The checks below
+        // still see it on the set's backing colour, as before, and the real cut-out is saved as its <id>_rmbg.png.
+        let transparent = model == NB3.id && job.kind == .symbol && !stacks && [.anchor, .match, .familyEdit].contains(step.mode)
+        let backingCG = transparent ? DispatchQueue.main.sync { nsColor(self.backing.rgb).cgColor } : nil
         func draw(_ prompt: String, _ inputs: [Data]) -> (png: Data?, cost: Double, error: String?) {
-            let r = sizedRequest(job, prompt: prompt, inputs: inputs, model: model)
+            let r = sizedRequest(job, prompt: prompt, inputs: inputs, model: model, background: transparent ? "TRANSPARENT" : nil)
             escalations += r.escalations
-            return (r.png, r.cost, r.error)
+            guard let backingCG, let png = r.png, let cg = loadCGImage(data: png), cgHasTransparency(cg),
+                  let onBacking = compositeOnColor(cg, backingCG).flatMap(encodePNG) else { return (r.png, r.cost, r.error) }
+            keepNativeAlpha(onBacking, png)
+            return (onBacking, r.cost, r.error)
         }
         var r = draw(prompt, inputs)
 
@@ -28612,6 +29356,7 @@ final class GDDToAssetsRun: ObservableObject {
             let dst = folder.appendingPathComponent(stacks ? FrameStack.aloneName(job.id) : job.filename)
             do {
                 try png.write(to: dst)
+                if let alpha = takeNativeAlpha(png) { try? alpha.write(to: rmbgOutputURL(dst), options: .atomic) }
                 // A low pay redrawn after the sheet is already listed from its first cut.
                 DispatchQueue.main.async { if !self.produced.contains(dst) { self.produced.append(dst) } }
             } catch {
@@ -28872,10 +29617,21 @@ final class GDDToAssetsRun: ObservableObject {
         if removeBackground && !symbolPNGs.isEmpty {
             self.keying = true
             self.status += "  Removing symbol backgrounds — carrying on in the background."
+            // Drawn transparent by Nano Banana 3: its own cut-out is already beside it, newer than the picture.
+            func mtime(_ u: URL) -> Date? { (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate }
+            let native = symbolPNGs.filter { u in
+                guard let cut = mtime(rmbgOutputURL(u)), let pic = mtime(u) else { return false }
+                return cut >= pic
+            }
+            let toKey = symbolPNGs.filter { !native.contains($0) }
+            let cutOut: ([URL], @escaping ([URL]) -> Void) -> Void = { urls, done in
+                if urls.isEmpty { done([]) } else { cutOutSymbols(urls, onDone: done) }
+            }
             // Each symbol stays on its own canvas, so the set registers. Putting a trimmed
             // cut-out back by finding the subject in the source was off by up to 35px: the
             // source's faint glow counts as subject, the cut does not.
-            cutOutSymbols(symbolPNGs) { done in
+            cutOut(toKey) { keyed in
+                let done = keyed + native.map(rmbgOutputURL)
                 self.keying = false
                 self.status = done.isEmpty
                     ? "Background removal didn’t produce anything — see Navigator's log."
