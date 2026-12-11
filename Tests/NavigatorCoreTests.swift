@@ -15146,3 +15146,21 @@ final class NativeBGRemovalTests: XCTestCase {
         XCTAssertNil(NativeBGRemoval.softMatte(rgba: noise, width: n, height: n))
     }
 }
+
+final class OldCopiesRulesTests: XCTestCase {
+    func testOlderAndSameVersionCopiesGoNewerAndBuildsStay() {
+        let copies: [(path: String, version: String)] = [
+            ("/Applications/Navigator.app", "2.29.14"),            // the old admin copy
+            ("/Users/u/Downloads/Navigator.app", "2.29.15"),        // same version, a leftover
+            ("/Users/u/Applications/Navigator.app", "2.29.15"),     // the one running
+            ("/Users/u/Desktop/Navigator.app", "2.30.0"),           // newer: kept
+            ("/Users/u/.Trash/Navigator.app", "2.29.1"),            // already in the Trash
+            ("/private/tmp/nav-x/out/Navigator.app", "2.29.10"),    // a build product
+        ]
+        let stale = OldCopiesRules.stale(running: "/Users/u/Applications/Navigator.app", version: "2.29.15",
+                                         copies: copies, buildRoots: ["/private/tmp/", "/tmp/"])
+        XCTAssertEqual(stale, ["/Applications/Navigator.app", "/Users/u/Downloads/Navigator.app"])
+        XCTAssertTrue(OldCopiesRules.isNewer("2.29.10", than: "2.29.9"))
+        XCTAssertFalse(OldCopiesRules.isNewer("2.29.9", than: "2.29.10"))
+    }
+}

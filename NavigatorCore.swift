@@ -4693,6 +4693,31 @@ enum TeamDrivesRules {
 
 // MARK: - Exporting a converted copy, without eating the original
 
+/// Which other copies of Navigator on this Mac to clear out after an update (2.29.15). The user wants
+/// one Navigator: every other copy at this version or older goes, a NEWER one is kept (the user may be
+/// running an old copy by mistake), and build products (a /tmp worktree, the source folder) are left
+/// for the build to manage.
+enum OldCopiesRules {
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        func parts(_ s: String) -> [Int] { s.split(separator: ".").map { Int($0.filter(\.isNumber)) ?? 0 } }
+        let x = parts(a), y = parts(b)
+        for i in 0..<max(x.count, y.count) where (i < x.count ? x[i] : 0) != (i < y.count ? y[i] : 0) {
+            return (i < x.count ? x[i] : 0) > (i < y.count ? y[i] : 0)
+        }
+        return false
+    }
+    static func stale(running: String, version: String, copies: [(path: String, version: String)],
+                      buildRoots: [String]) -> [String] {
+        let me = (running as NSString).standardizingPath
+        return copies.filter { c in
+            let p = (c.path as NSString).standardizingPath
+            return p != me && !p.contains("/.Trash/") && !p.hasPrefix(me + "/")
+                && !buildRoots.contains { p.hasPrefix($0) }
+                && !isNewer(c.version, than: version)
+        }.map(\.path)
+    }
+}
+
 enum ExportRules {
     /// Formats "Save a Copy As" offers. WebP is encoded by the external `cwebp` because
     /// CGImageDestination on macOS can DECODE WebP but not write it (verified: it is absent from

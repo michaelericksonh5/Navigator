@@ -16612,6 +16612,45 @@ final class BatchRenameController {
 // Your settings live in UserDefaults / ~/Library — replacing the .app bundle
 // doesn't touch them, and the stable signing identity keeps macOS permission
 // grants intact — so updating never wipes your personalization.
+/// After an update, other copies of Navigator on this Mac at this version or older go to the Trash, so
+/// Finder's Open With lists one Navigator. A copy this account can't remove (an admin's /Applications
+/// install) is named once, with who can remove it. Runs once per version.
+enum OldCopies {
+    static func clearOnceAfterUpdate() {
+        let version = Updater.currentVersion
+        guard Prefs.d.string(forKey: "oldCopiesCheckedVersion") != version else { return }
+        let running = Bundle.main.bundleURL.path
+        DispatchQueue.global(qos: .utility).async {
+            guard let id = Bundle.main.bundleIdentifier,
+                  let out = try? ExternalProcess.run("/usr/bin/mdfind", arguments: ["kMDItemCFBundleIdentifier == '\(id)'"]).completed(),
+                  out.status == 0 else { return }
+            let copies = out.out.split(separator: "\n").map(String.init).compactMap { p -> (path: String, version: String)? in
+                guard let v = Bundle(path: p)?.infoDictionary?["CFBundleShortVersionString"] as? String else { return nil }
+                return (p, v)
+            }
+            let stale = OldCopiesRules.stale(running: running, version: version, copies: copies,
+                                             buildRoots: ["/private/tmp/", "/tmp/", NSHomeDirectory() + "/NavigatorApp/"])
+            var kept: [String] = []
+            for p in stale {
+                let u = URL(fileURLWithPath: p)
+                if (try? FileManager.default.trashItem(at: u, resultingItemURL: nil)) != nil {
+                    _ = try? ExternalProcess.run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+                                                 arguments: ["-u", p]).completed()
+                } else { kept.append(p) }
+            }
+            DispatchQueue.main.async {
+                Prefs.d.set(version, forKey: "oldCopiesCheckedVersion")
+                guard !kept.isEmpty else { return }
+                let a = NSAlert()
+                a.messageText = "An older Navigator is still on this Mac"
+                a.informativeText = "Your account can't remove:\n\n" + kept.joined(separator: "\n")
+                    + "\n\nAsk IT (or whoever installed it) to delete it, so Open With shows one Navigator. Keep using this one: \(running)"
+                a.addButton(withTitle: "OK"); a.runModal()
+            }
+        }
+    }
+}
+
 enum Updater {
     static let repo = "michaelericksonh5/Navigator"
     static var currentVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0" }
@@ -18657,6 +18696,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         PickerBridge.shared.reload()
         ensureSMBTuning()
         Updater.check(userInitiated: false)   // silent, throttled to once/day; prompts only if an update exists
+        OldCopies.clearOnceAfterUpdate()
         NetworkBrowser.shared.start()
         // Quietly put pinned network drives back if they dropped. No-op for anyone
         // whose sidebar has no network drives.
