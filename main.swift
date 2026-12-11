@@ -4506,6 +4506,8 @@ struct NB3Result {
     var text: String?
     var modelTurn: [[String: Any]] = []
     var error: String?
+    /// The meter's id for this conversation (service 1.8.0): continue with it instead of sending the turns back.
+    var conversationID: String?
     var pngs: [Data] { images.filter { $0.mime == "image/png" }.map(\.data) }
 }
 
@@ -4521,13 +4523,15 @@ extension H5GService {
     /// another Gemini image model use the same path (a continued Restyle on Nano Banana 2.1 or Pro).
     static func nb3(prompt: String?, inputs: [Data] = [], background: String? = nil, task: String? = nil,
                     size: String? = nil, aspect: String? = nil, baseImage: Data? = nil, maskImage: Data? = nil,
-                    history: [[String: Any]] = [], thinking: String? = nil, model: String = NB3.id) -> NB3Result {
+                    history: [[String: Any]] = [], thinking: String? = nil, model: String = NB3.id,
+                    conversationID: String? = nil) -> NB3Result {
         if PaidCalls.disabled { return NB3Result(error: PaidCalls.refusal) }
         guard let base = baseURL, let url = URL(string: base + "/v1/images") else { return NB3Result(error: "Couldn’t find the AI service URL.") }
         guard let token else { return NB3Result(error: "Not signed in to Vertex. Use AI → Sign in to Google first.") }
         var need = NB3.neededCapabilities(background: background != nil, task: task, mask: maskImage != nil,
                                           customSize: size?.contains("x") == true, history: !history.isEmpty)
         if model != NB3.id { need.removeFirst(); need.append("image.model.\(model.replacingOccurrences(of: "-", with: "_").replacingOccurrences(of: ".", with: "_"))") }
+        if conversationID != nil { need.append("image.conversation_id") }
         let missing = need.filter { !capabilities().contains($0) }
         if !missing.isEmpty {
             return NB3Result(error: "The AI service doesn’t offer this yet (\(missing.joined(separator: ", "))). Ask the maintainer to update it.")
@@ -4543,6 +4547,10 @@ extension H5GService {
         if let aspect { body["aspect_ratio"] = aspect }
         if !history.isEmpty { body["history"] = history }
         if let thinking { body["thinking_level"] = thinking }
+        // Service 1.8.0 keeps the conversation: continue by id, and ask for the reply without the multi-megabyte
+        // thought signatures (a 2K NB3 picture's is 18.8 MB).
+        if let conversationID { body["conversation_id"] = conversationID }
+        else if task == nil, maskImage == nil, capabilities().contains("image.conversation_id") { body["conversation"] = true }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -4562,7 +4570,7 @@ extension H5GService {
                 return
             }
             var r = NB3Result(cost: (j["cost_usd"] as? Double) ?? 0, text: j["text"] as? String,
-                              modelTurn: (j["model_turn"] as? [[String: Any]]) ?? [])
+                              modelTurn: (j["model_turn"] as? [[String: Any]]) ?? [], conversationID: j["conversation_id"] as? String)
             for im in (j["images"] as? [[String: Any]]) ?? [] {
                 if let b = im["base64"] as? String, let d = Data(base64Encoded: b) { r.images.append(((im["mime"] as? String) ?? "image/png", d)) }
             }
@@ -4584,6 +4592,8 @@ final class NBConversation: @unchecked Sendable {
     private(set) var turns: [[String: Any]] = []
     /// The last picture the model drew, for a continuation too big to send whole (see `next`).
     private(set) var lastImage: Data?
+    /// The meter's id for the conversation (service 1.8.0); when set, `next` sends only it and the prompt.
+    private(set) var id: String?
     /// What the conversation weighs on the wire: pictures and thought signatures, base64.
     var wireBytes: Int {
         turns.reduce(0) { sum, t in sum + ((t["parts"] as? [[String: Any]]) ?? []).reduce(0) { s, p in
@@ -4602,7 +4612,8 @@ final class NBConversation: @unchecked Sendable {
             if let s = part["thought_signature"] { p["thought_signature"] = s }
             return p
         }
-        guard !modelParts.isEmpty else { return false }
+        if let c = result.conversationID { id = c }
+        guard !modelParts.isEmpty || result.conversationID != nil else { return false }
         if let i = result.modelTurn.compactMap({ $0["image_index"] as? Int }).last, result.images.indices.contains(i) { lastImage = result.images[i].data }
         let userParts: [[String: Any]] = userImages.map { ["image": ["base64": $0.base64EncodedString(), "mime": pictureMime($0)]] }
             + (prompt.isEmpty ? [] : [["text": prompt]])
@@ -4616,6 +4627,11 @@ final class NBConversation: @unchecked Sendable {
     /// continuation that big is sent instead as a fresh edit of the last picture, which always fits; it starts
     /// a new conversation from there.
     func next(_ prompt: String) -> NB3Result {
+        if let id {
+            let r = H5GService.nb3(prompt: prompt, model: model, conversationID: id)
+            if r.error == nil { record(userImages: [], prompt: prompt, result: r) }
+            return r
+        }
         if wireBytes > NBConversationRules.maxWireBytes, let last = lastImage {
             navLog("nb continue: conversation is \(wireBytes / 1_000_000) MB — over what the service takes, so this turn edits the last picture afresh")
             guard let input = nb3InlineBytes(last) else { return NB3Result(error: "The last picture couldn’t be prepared to continue from.") }
@@ -4639,19 +4655,22 @@ enum NBConversations {
 
 /// A picture's bytes as the meter takes them: the file itself when it is a PNG/JPEG/WebP under the 7 MB inline
 /// limit, else re-encoded as PNG (scaled down to fit when even that is too big).
+/// Largest picture the meter takes: 22 MB since service 1.8.0 (over 7 MB it reads them from Cloud Storage), 7 MB before.
+func nb3InputLimit() -> Int { H5GService.capabilities().contains("image.large_inputs") ? 22 * 1024 * 1024 : 7 * 1024 * 1024 }
+
 func nb3InputBytes(_ url: URL) -> Data? {
-    if let d = try? Data(contentsOf: url), d.count <= 7 * 1024 * 1024, ["png", "jpg", "jpeg", "webp"].contains(url.pathExtension.lowercased()) { return d }
+    if let d = try? Data(contentsOf: url), d.count <= nb3InputLimit(), ["png", "jpg", "jpeg", "webp"].contains(url.pathExtension.lowercased()) { return d }
     return loadCGImage(url).flatMap(inlineBytes)
 }
 
 /// Picture bytes under the meter's 7 MB inline limit: as they are, else JPEG when opaque (an NB3 2K PNG is 8-11 MB),
 /// else a PNG scaled down until it fits.
 func nb3InlineBytes(_ data: Data) -> Data? {
-    data.count <= 7 * 1024 * 1024 ? data : loadCGImage(data: data).flatMap(inlineBytes)
+    data.count <= nb3InputLimit() ? data : loadCGImage(data: data).flatMap(inlineBytes)
 }
 
 private func inlineBytes(_ start: CGImage) -> Data? {
-    let limit = 7 * 1024 * 1024
+    let limit = nb3InputLimit()
     var cg = start
     if !cgHasTransparency(cg) {
         let out = NSMutableData()
@@ -21046,6 +21065,7 @@ enum H5GService {
             return (nil, nil, "The AI service doesn’t offer Nano Banana 3 yet. Ask the maintainer to deploy service 1.6.0 or later.")
         }
         var body: [String: Any] = ["prompt": prompt, "model": modelID]
+        if turn != nil, capabilities().contains("image.conversation_id") { body["conversation"] = true }
         if let background {
             guard capabilities().contains("image.background") else { return (nil, nil, "The AI service can’t make transparent pictures yet (image.background). Ask the maintainer to update it.") }
             body["background"] = background
@@ -21095,7 +21115,7 @@ enum H5GService {
             out = (png, j["cost_usd"] as? Double, nil)
             if let turn {
                 var r = NB3Result(cost: (j["cost_usd"] as? Double) ?? 0, text: j["text"] as? String,
-                                  modelTurn: (j["model_turn"] as? [[String: Any]]) ?? [])
+                                  modelTurn: (j["model_turn"] as? [[String: Any]]) ?? [], conversationID: j["conversation_id"] as? String)
                 for im in (j["images"] as? [[String: Any]]) ?? [] {
                     if let b = im["base64"] as? String, let d = Data(base64Encoded: b) { r.images.append(((im["mime"] as? String) ?? "image/png", d)) }
                 }
