@@ -15204,3 +15204,16 @@ final class NB3RulesTests: XCTestCase {
         XCTAssertNil(PSDWriter.build(width: w, height: h, layers: [.init(name: "bad", rgba: [0, 0, 0])]))
     }
 }
+
+final class ReopenRulesTests: XCTestCase {
+    func testHiddenHelperWindowsDoNotCountAsShowing() {
+        let hidden = ReopenRules.Win(titled: false, alpha: 0, visible: true, minimized: false)    // the web worker
+        let minimized = ReopenRules.Win(titled: true, alpha: 1, visible: false, minimized: true)
+        let showing = ReopenRules.Win(titled: true, alpha: 1, visible: true, minimized: false)
+        let closed = ReopenRules.Win(titled: true, alpha: 1, visible: false, minimized: false)
+        XCTAssertEqual(ReopenRules.action([hidden, minimized]), .restore(1))       // the case that did nothing
+        XCTAssertEqual(ReopenRules.action([hidden, closed]), .openMain)
+        XCTAssertEqual(ReopenRules.action([hidden]), .openMain)
+        XCTAssertEqual(ReopenRules.action([minimized, showing]), .bringForward(1))
+    }
+}

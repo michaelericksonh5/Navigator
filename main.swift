@@ -19904,8 +19904,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     // Clicking the Dock icon (or reopening) with no window visible brings the
     // browser up — important since an image-only launch keeps it hidden.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { showMainWindow() }
-        return true
+        // `flag` counts the hidden web-view window (see ReopenRules), so it is not trusted.
+        let wins = NSApp.windows
+        switch ReopenRules.action(wins.map { .init(titled: $0.styleMask.contains(.titled), alpha: Double($0.alphaValue),
+                                                    visible: $0.isVisible, minimized: $0.isMiniaturized) }) {
+        case .bringForward(let i): wins[i].makeKeyAndOrderFront(nil)
+        case .restore(let i): wins[i].deminiaturize(nil); wins[i].makeKeyAndOrderFront(nil)
+        case .openMain: showMainWindow()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        return false
     }
     func applicationWillTerminate(_ notification: Notification) {
         // Set BEFORE the save: quitting closes every window, and the willClose hook

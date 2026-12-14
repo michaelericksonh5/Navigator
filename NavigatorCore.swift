@@ -4941,6 +4941,21 @@ enum PSDWriter {
     }
 }
 
+/// What a click on the Dock icon should do (2.29.18). AppKit's `hasVisibleWindows` counts Navigator's hidden
+/// helper windows — the off-screen, see-through web view that loads Google Docs and the theme hub stays "visible"
+/// once used — so with the real window minimized or closed, a Dock click did nothing at all. Decided here by the
+/// real windows only: titled ones that can be seen.
+enum ReopenRules {
+    struct Win { let titled: Bool; let alpha: Double; let visible: Bool; let minimized: Bool }
+    enum Action: Equatable { case bringForward(Int), restore(Int), openMain }
+    static func action(_ windows: [Win]) -> Action {
+        let real = windows.indices.filter { windows[$0].titled && windows[$0].alpha > 0 }
+        if let i = real.first(where: { windows[$0].visible && !windows[$0].minimized }) { return .bringForward(i) }
+        if let i = real.first(where: { windows[$0].minimized }) { return .restore(i) }
+        return .openMain
+    }
+}
+
 enum AIUpscaleModel: String, CaseIterable {
     /// First: Nano Banana 3's own upscale task (2.29.16) — about half Pro's price at 4K, up to 14 pictures a call.
     case nb3 = "nb3"
