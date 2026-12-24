@@ -4956,6 +4956,36 @@ enum ReopenRules {
     }
 }
 
+/// The Google sign-in Google's Identity-Aware Proxy asks for in front of the AI service (DEVOP-9774, 24 Dec 2026):
+/// what can be decided without the network.
+enum GoogleTokenRules {
+    /// What an ID token says (not verified here: Google's gate does that).
+    static func claims(_ token: String) -> [String: Any] {
+        let parts = token.split(separator: ".")
+        guard parts.count >= 2 else { return [:] }
+        var b = String(parts[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while b.count % 4 != 0 { b += "=" }
+        guard let d = Data(base64Encoded: b), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
+        return j
+    }
+    /// Sent only with five minutes of life left; Google makes them for an hour.
+    static func isLive(_ token: String?, now: Double = Date().timeIntervalSince1970) -> Bool {
+        guard let token, !token.isEmpty, let exp = claims(token)["exp"] as? Double else { return false }
+        return exp - now > 300
+    }
+    /// What a 401/403 means. The service answers in JSON; plain text or HTML is Google's gate in front of it, and calling
+    /// that an expired session sent people to sign in again, which changes nothing.
+    static func refusal(status: Int, text: String, sentGoogle: Bool) -> String {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || t.hasPrefix("{") {
+            return status == 403 ? "The AI service refused access." : "Your Vertex session has expired — sign in again (AI ▸ Sign in to Google)."
+        }
+        if !sentGoogle { return "The AI service now needs your Google sign-in on this Mac: AI ▸ Sign in to Google." }
+        return "Google refused your sign-in at the AI service (HTTP \(status)\(t.hasPrefix("<") ? "" : ": " + String(t.prefix(120)))). "
+            + "Your account may not have access yet; ask DevOps (DEVOP-9774)."
+    }
+}
+
 enum AIUpscaleModel: String, CaseIterable {
     /// First: Nano Banana 3's own upscale task (2.29.16) — about half Pro's price at 4K, up to 14 pictures a call.
     case nb3 = "nb3"

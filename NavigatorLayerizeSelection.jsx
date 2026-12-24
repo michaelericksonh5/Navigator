@@ -461,6 +461,67 @@ function h5gToken() {
     } catch (e) { return null; }
 }
 
+// Google's gate in front of the service (DEVOP-9774, 24 Dec 2026): every request also carries a Google ID token in
+// Proxy-Authorization. One sign-in per computer, shared by every H5G tool: ~/.h5g-ai-gen/google.json {id_token,
+// refresh_token, saved} and device-client.json {client_id, client_secret}, made by Navigator's AI > Sign in to Google,
+// `node client.mjs login` or the Loc Tool. Renewed here with curl when it is about to end. Never logged or shown.
+function readJsonFile(f) {
+    try {
+        if (!f.exists) { return null; }
+        f.encoding = "UTF-8"; f.open("r"); var t = f.read(); f.close();
+        return JSON.parse(t);
+    } catch (e) { return null; }
+}
+function b64urlDecode(s) {
+    var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", out = "", bits = 0, val = 0;
+    s = String(s).replace(/-/g, "+").replace(/_/g, "/").replace(/[=]+$/, "");
+    for (var i = 0; i < s.length; i++) {
+        var c = chars.indexOf(s.charAt(i)); if (c < 0) { continue; }
+        val = (val << 6) | c; bits += 6;
+        if (bits >= 8) { bits -= 8; out += String.fromCharCode((val >> bits) & 255); }
+    }
+    return out;
+}
+function idTokenLive(tok) {   // sent only with five minutes of life left; Google makes them for an hour
+    try {
+        var claims = JSON.parse(b64urlDecode(String(tok).split(".")[1]));
+        return typeof claims.exp === "number" && claims.exp - (new Date().getTime() / 1000) > 300;
+    } catch (e) { return false; }
+}
+function googleIdToken() {
+    var home = homeDir(); if (!home) { return null; }
+    var gf = new File(home + "/.h5g-ai-gen/google.json"), saved = readJsonFile(gf);
+    if (saved && saved.id_token && idTokenLive(saved.id_token)) { return String(saved.id_token); }
+    var client = readJsonFile(new File(home + "/.h5g-ai-gen/device-client.json"));
+    if (!saved || !saved.refresh_token || !client || !client.client_id) { return null; }
+    var form = tempFile("google_renew", "txt");   // the secrets go to curl in a file, never on the command line
+    form.encoding = "UTF-8"; form.open("w");
+    form.write("client_id=" + encodeURIComponent(client.client_id) + "&client_secret=" + encodeURIComponent(client.client_secret || "") +
+               "&refresh_token=" + encodeURIComponent(saved.refresh_token) + "&grant_type=refresh_token");
+    form.close();
+    var resp = curl('-s -S --max-time 30 -X POST "https://oauth2.googleapis.com/token" --data @"' + form.fsName + '"');
+    try { form.remove(); } catch (e0) {}
+    var body = null; try { body = JSON.parse(resp); } catch (e1) { body = null; }
+    if (!body || !body.id_token) { log("Google did not renew the sign-in" + (body && body.error ? " (" + body.error + ")" : "")); return null; }
+    var d = new Date();
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    var iso = d.getUTCFullYear() + "-" + p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate()) + "T" + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + ":" + p(d.getUTCSeconds()) + "Z";
+    try {
+        gf.encoding = "UTF-8";
+        if (gf.open("w")) {   // the same file, so it keeps its owner-only permissions
+            gf.write('{"id_token":' + JSON.stringify(String(body.id_token)) + ',"refresh_token":' +
+                     JSON.stringify(String(body.refresh_token || saved.refresh_token)) + ',"saved":"' + iso + '"}');
+            gf.close();
+        }
+    } catch (e2) {}
+    return String(body.id_token);
+}
+/// The curl headers every request to the service carries.
+function h5gHeaders(token) {
+    var g = googleIdToken();
+    return '-H "Authorization: Bearer ' + token + '" ' + (g ? '-H "Proxy-Authorization: Bearer ' + g + '" ' : '');
+}
+
 /// The metered service's URL: the env var the client honours, else scraped out of the client itself.
 function h5gServiceURL() {
     var env = $.getenv("H5G_AIGEN_URL");
@@ -952,6 +1013,11 @@ function isTransientError(msg) {
 function friendlyError(msg) {
     if (isTransientError(msg)) { return "the AI service is busy \u2014 try Analyze again in a moment"; }
     var s = String(msg);
+    // Google's gate answers in plain text ("Invalid IAP credentials"), not the service's JSON.
+    if (/IAP credentials/i.test(s)) {
+        return /empty token/i.test(s) ? "the AI service needs your Google sign-in on this computer: Navigator > AI > Sign in to Google"
+                                      : "Google refused your sign-in at the AI service; your account may not have access yet (DEVOP-9774)";
+    }
     var cut = s.indexOf("<!DOCTYPE");
     if (cut < 0) { cut = s.indexOf("<html"); }
     if (cut >= 0) { s = s.substring(0, cut); }
@@ -1101,7 +1167,7 @@ function requestPlan(pngFile, purpose) {
         "  purpose: " + purpose.label + "  model: " + PLAN_MODEL + "  thinking: " + PLAN_THINKING);
     var lastError = "no response";
     for (var attempt = 0; attempt < 2; attempt++) {
-        var resp = curl('-s -S --max-time 120 -X POST -H "Authorization: Bearer ' + token + '" ' +
+        var resp = curl('-s -S --max-time 120 -X POST ' + h5gHeaders(token) +
                         '-H "Content-Type: application/json" "' + base + '/v1/vision" ' +
                         '-d @"' + payload.fsName + '"');
         if (resp) {

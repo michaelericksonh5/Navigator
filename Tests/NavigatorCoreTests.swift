@@ -15217,3 +15217,23 @@ final class ReopenRulesTests: XCTestCase {
         XCTAssertEqual(ReopenRules.action([minimized, showing]), .bringForward(1))
     }
 }
+
+final class GoogleTokenRulesTests: XCTestCase {
+    private func jwt(_ claims: [String: Any]) -> String {
+        let d = try! JSONSerialization.data(withJSONObject: claims)
+        return "x." + d.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "") + ".y"
+    }
+    func testIDTokenRenewedBeforeItEnds() {
+        XCTAssertTrue(GoogleTokenRules.isLive(jwt(["exp": 2000]), now: 1000))
+        XCTAssertFalse(GoogleTokenRules.isLive(jwt(["exp": 1200]), now: 1000))
+        XCTAssertFalse(GoogleTokenRules.isLive(nil, now: 1000))
+        XCTAssertFalse(GoogleTokenRules.isLive("garbage", now: 1000))
+        XCTAssertEqual(GoogleTokenRules.claims(jwt(["email": "a@high5games.com"]))["email"] as? String, "a@high5games.com")
+    }
+    func testGateRefusalIsNotCalledAnExpiredSession() {
+        XCTAssertTrue(GoogleTokenRules.refusal(status: 401, text: "Invalid IAP credentials: empty token", sentGoogle: false).contains("Google sign-in on this Mac"))
+        XCTAssertTrue(GoogleTokenRules.refusal(status: 401, text: "Invalid IAP credentials", sentGoogle: true).contains("DEVOP-9774"))
+        XCTAssertTrue(GoogleTokenRules.refusal(status: 401, text: "{\"error\":\"bad\"}", sentGoogle: true).contains("session has expired"))
+    }
+}

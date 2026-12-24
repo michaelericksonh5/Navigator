@@ -3840,6 +3840,38 @@ enum VertexSetup {
     /// same window opens the theme hub to confirm it, then closes. With no Vertex service set up, just the
     /// web sign-in. Calls back on the main thread with the account (when Vertex confirmed one) or an error.
     @MainActor static func signInEverywhere(completion: @escaping (String?, String?) -> Void) {
+        // First the Google sign-in Google's gate in front of the service asks for (DEVOP-9774), once per Mac; then the
+        // service's own session, unless the saved one still works.
+        guard H5GService.baseURL != nil else { meterSignIn(completion: completion); return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            if GoogleIdentity.idToken() == nil {
+                guard let client = GoogleIdentity.deviceClient() else {
+                    DispatchQueue.main.async { completion(nil, "This Mac doesn’t have the AI service’s sign-in client yet (device-client.json), so Google’s gate in front of the service can’t be passed here. Ask Michael for it (DEVOP-9774) and put it in ~/.h5g-ai-gen.") }
+                    return
+                }
+                let r = GoogleIdentity.deviceSignIn(client) { code, url in MainActor.assumeIsolated { showGoogleCode(code, url) } }
+                guard r.0 != nil else { DispatchQueue.main.async { completion(nil, r.1) }; return }
+            }
+            let who = H5GService.token == nil ? (email: String?.none, error: String?.none) : H5GService.me()
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                if let email = who.email { completion(email, nil) } else { meterSignIn(completion: completion) }
+            } }
+        }
+    }
+
+    /// The code of Google's device sign-in, shown once and copied, with Google's page opened beside it.
+    @MainActor private static func showGoogleCode(_ code: String, _ url: URL) {
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(code, forType: .string)
+        NSWorkspace.shared.open(url)
+        let a = NSAlert()
+        a.messageText = "Sign in to Google: \(code)"
+        a.informativeText = "Google’s page has opened. Enter this code there (it’s copied — paste it) and choose your @high5games.com account. Navigator carries on by itself once you’ve done it. This is needed once on this Mac."
+        a.addButton(withTitle: "OK")
+        a.runModal()
+    }
+
+    /// The service's own session (its browser sign-in), with the Docs and theme hub web session.
+    @MainActor static func meterSignIn(completion: @escaping (String?, String?) -> Void) {
         let hub = GoogleWebSession.themeHubURL.flatMap(URL.init(string:))
         guard let base = H5GService.baseURL else {
             guard let hub else { completion(nil, "Neither the Vertex service nor the theme hub is set up on this Mac."); return }
@@ -4553,7 +4585,7 @@ extension H5GService {
         else if task == nil, maskImage == nil, capabilities().contains("image.conversation_id") { body["conversation"] = true }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        H5GService.authorize(&req, token)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 600
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -4566,7 +4598,7 @@ extension H5GService {
             let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             guard http.statusCode == 200, let j else {
                 out = NB3Result(cost: (j?["cost_usd"] as? Double) ?? 0,
-                                error: "AI service HTTP \(http.statusCode): " + String((String(data: data, encoding: .utf8) ?? "").prefix(400)))
+                                error: H5GService.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "", req))
                 return
             }
             var r = NB3Result(cost: (j["cost_usd"] as? Double) ?? 0, text: j["text"] as? String,
@@ -21010,6 +21042,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 // So: a vision model reads the reference and reduces it to subject-free TEXT, and
 // only the image being restyled is ever sent as pixels. See RestyleRules.
 
+/// The Google sign-in Google's Identity-Aware Proxy asks for in front of the AI service (DEVOP-9774, 24 Dec 2026). One
+/// per computer, shared with the Loc Tool and the AI Connect plugin: ~/.h5g-ai-gen/google.json {id_token, refresh_token,
+/// saved} and device-client.json {client_id, client_secret}, the sign-in client from Secret Manager. Never logged or shown.
+enum GoogleIdentity {
+    static let folder = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".h5g-ai-gen")
+    static var googleFile: URL { folder.appendingPathComponent("google.json") }
+    static var clientFile: URL { folder.appendingPathComponent("device-client.json") }
+    private static let lock = NSLock()
+
+    private static func read(_ u: URL) -> [String: Any] {
+        (try? Data(contentsOf: u)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+    }
+    /// Written whole, readable by its owner only.
+    static func savePrivate(_ value: [String: Any], to u: URL) {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let tmp = folder.appendingPathComponent(".token-\(UUID().uuidString)")
+        guard let d = try? JSONSerialization.data(withJSONObject: value),
+              FileManager.default.createFile(atPath: tmp.path, contents: d, attributes: [.posixPermissions: 0o600]) else { return }
+        _ = try? FileManager.default.replaceItemAt(u, withItemAt: tmp)
+        if FileManager.default.fileExists(atPath: tmp.path) { try? FileManager.default.moveItem(at: tmp, to: u) }
+    }
+    private static func now() -> String { let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime]; return f.string(from: Date()) }
+
+    private static func post(_ url: String, _ form: [String: String]) -> (Int, [String: Any]) {
+        var req = URLRequest(url: URL(string: url)!)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var c = URLComponents(); c.queryItems = form.map { URLQueryItem(name: $0.key, value: $0.value) }
+        req.httpBody = c.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
+        req.timeoutInterval = 30
+        var out: (Int, [String: Any]) = (0, [:])
+        let sem = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: req) { d, r, _ in
+            out = ((r as? HTTPURLResponse)?.statusCode ?? 0, d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:])
+            sem.signal()
+        }.resume()
+        sem.wait()
+        return out
+    }
+
+    /// A live Google ID token, renewed with the saved refresh token when it is about to end; nil when there is none.
+    static func idToken() -> String? {
+        if let t = read(googleFile)["id_token"] as? String, GoogleTokenRules.isLive(t) { return t }
+        lock.lock(); defer { lock.unlock() }
+        let saved = read(googleFile)   // another tool may have renewed it meanwhile
+        if let t = saved["id_token"] as? String, GoogleTokenRules.isLive(t) { return t }
+        let client = read(clientFile)
+        guard let refresh = saved["refresh_token"] as? String, !refresh.isEmpty, let id = client["client_id"] as? String else { return nil }
+        let (status, body) = post("https://oauth2.googleapis.com/token", ["client_id": id, "client_secret": client["client_secret"] as? String ?? "",
+                                                                          "refresh_token": refresh, "grant_type": "refresh_token"])
+        guard status == 200, let token = body["id_token"] as? String else { return nil }
+        var next = saved
+        next["id_token"] = token; next["refresh_token"] = (body["refresh_token"] as? String) ?? refresh; next["saved"] = now()
+        savePrivate(next, to: googleFile)
+        return token
+    }
+
+    /// This Mac's sign-in client: device-client.json, else from Secret Manager when gcloud may read it.
+    static func deviceClient() -> [String: String]? {
+        let have = read(clientFile)
+        if let id = have["client_id"] as? String, let secret = have["client_secret"] as? String, !id.isEmpty, !secret.isEmpty {
+            return ["client_id": id, "client_secret": secret]
+        }
+        for g in [NSHomeDirectory() + "/google-cloud-sdk/bin/gcloud", "/opt/homebrew/bin/gcloud", "/usr/local/bin/gcloud"]
+            where FileManager.default.isExecutableFile(atPath: g) {
+            guard let out = try? ExternalProcess.run(g, arguments: ["secrets", "versions", "access", "latest", "--secret=ai-gen-meter-device-oauth",
+                                                                    "--project=h5g-ai-gen", "--quiet"], timeout: 60).completed(),
+                  out.status == 0, let j = try? JSONSerialization.jsonObject(with: out.stdout) as? [String: Any],
+                  let id = j["client_id"] as? String, let secret = j["client_secret"] as? String else { continue }
+            savePrivate(["client_id": id, "client_secret": secret], to: clientFile)
+            return ["client_id": id, "client_secret": secret]
+        }
+        return nil
+    }
+
+    /// Google's device sign-in: Navigator shows a short code and opens Google's page; the person enters it. Runs off the
+    /// main thread; `show(code, url)` is called on the main thread. The ID token, or an error.
+    static func deviceSignIn(_ client: [String: String], show: @escaping (String, URL) -> Void) -> (String?, String?) {
+        let (status, start) = post("https://oauth2.googleapis.com/device/code", ["client_id": client["client_id"] ?? "", "scope": "openid email"])
+        guard status == 200, let code = start["user_code"] as? String, let device = start["device_code"] as? String,
+              let page = (start["verification_url"] as? String).flatMap(URL.init(string:)), page.scheme == "https" else {
+            return (nil, "Google didn’t start the sign-in (HTTP \(status)).")
+        }
+        DispatchQueue.main.async { show(code, page) }
+        var wait = max(1.0, (start["interval"] as? Double) ?? 5)
+        let deadline = Date().addingTimeInterval(min(300, (start["expires_in"] as? Double) ?? 300))
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: wait)
+            let (s, body) = post("https://oauth2.googleapis.com/token", client.merging(["device_code": device,
+                                                                                         "grant_type": "urn:ietf:params:oauth:grant-type:device_code"]) { a, _ in a })
+            if s == 200, let token = body["id_token"] as? String {
+                guard (GoogleTokenRules.claims(token)["email"] as? String)?.hasSuffix("@high5games.com") == true else {
+                    return (nil, "Google sign-in didn’t confirm an H5G account. Choose your @high5games.com account.")
+                }
+                savePrivate(["id_token": token, "refresh_token": (body["refresh_token"] as? String) ?? "", "saved": now()], to: googleFile)
+                return (token, nil)
+            }
+            let e = body["error"] as? String
+            if e == "slow_down" { wait += 5 }
+            else if e != "authorization_pending" && s < 500 { return (nil, e == "access_denied" ? "Google sign-in was declined." : "Google sign-in failed (\(e ?? String(s))).") }
+        }
+        return (nil, "Google sign-in timed out. Try AI ▸ Sign in to Google again.")
+    }
+}
+
 /// The metered AI service, called directly.
 ///
 /// Navigator shells out to client.mjs elsewhere, but not for this: that client's alias
@@ -21018,6 +21155,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 /// full Vertex model ID (verified by posting raw IDs to /v1/images), so Navigator sends
 /// the ID and what you pick is what runs.
 enum H5GService {
+    /// Every request's two credentials: the service's session, and the Google ID token its gate reads (DEVOP-9774).
+    static func authorize(_ req: inout URLRequest, _ token: String) {
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let google = GoogleIdentity.idToken() { req.setValue("Bearer \(google)", forHTTPHeaderField: "Proxy-Authorization") }
+    }
+    /// An error for a non-200 reply, naming the gate when it is the gate that refused.
+    static func httpError(_ status: Int, _ text: String, _ req: URLRequest) -> String {
+        guard status == 401 || status == 403 else { return "AI service HTTP \(status): " + String(text.prefix(400)) }
+        return GoogleTokenRules.refusal(status: status, text: text, sentGoogle: req.value(forHTTPHeaderField: "Proxy-Authorization") != nil)
+    }
+
     static var token: String? {
         let f = (NSHomeDirectory() as NSString).appendingPathComponent(".h5g-ai-gen/token.json")
         guard let d = FileManager.default.contents(atPath: f),
@@ -21101,7 +21249,7 @@ enum H5GService {
            capabilities().contains("image.thinking_level") { body["thinking_level"] = "high" }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        H5GService.authorize(&req, token)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 600
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -21113,7 +21261,7 @@ enum H5GService {
             guard let data, let http = resp as? HTTPURLResponse else { out = (nil, nil, "no data"); return }
             let text = String(data: data, encoding: .utf8) ?? ""
             guard http.statusCode == 200 else {
-                out = (nil, nil, "AI service HTTP \(http.statusCode): " + String(text.prefix(400))); return
+                out = (nil, nil, H5GService.httpError(http.statusCode, text, req)); return
             }
             guard let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let b64 = j["image_base64"] as? String,
@@ -21141,7 +21289,7 @@ enum H5GService {
         guard let token else { return (nil, "Not signed in to Vertex.") }
         guard let url = URL(string: base + "/v1/me") else { return (nil, "bad service URL") }
         var req = URLRequest(url: url)
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        H5GService.authorize(&req, token)
         req.timeoutInterval = 30
         var out: (String?, String?) = (nil, "no response")
         let sem = DispatchSemaphore(value: 0)
@@ -21150,9 +21298,7 @@ enum H5GService {
             if let err { out = (nil, err.localizedDescription); return }
             guard let data, let http = resp as? HTTPURLResponse else { out = (nil, "no data"); return }
             guard http.statusCode == 200 else {
-                out = (nil, http.statusCode == 401
-                    ? "Your Vertex session has expired — sign in again."
-                    : "AI service HTTP \(http.statusCode)")
+                out = (nil, H5GService.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "", req))
                 return
             }
             let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -21213,7 +21359,7 @@ enum H5GService {
         guard let base = baseURL, let url = URL(string: base + path) else { return "no URL" }
         guard let token else { return "not signed in" }
         var req = URLRequest(url: url)
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        H5GService.authorize(&req, token)
         req.timeoutInterval = 60
         var out = "no response"
         let sem = DispatchSemaphore(value: 0)
@@ -21234,7 +21380,7 @@ enum H5GService {
         guard let token else { return "not signed in" }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        H5GService.authorize(&req, token)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         req.timeoutInterval = 120
@@ -21283,7 +21429,7 @@ enum H5GService {
         if let sc = model == nil ? Self.responseSchema : schema { body["response_schema"] = sc }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        H5GService.authorize(&req, token)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         // The symbol-set designer sends the whole plan in one request and gets a long
         // JSON answer back; 60s was sized for a one-line image description.
@@ -21297,7 +21443,7 @@ enum H5GService {
             guard let data, let http = resp as? HTTPURLResponse else { out = (nil, nil, "no data"); return }
             let text = String(data: data, encoding: .utf8) ?? ""
             guard http.statusCode == 200 else {
-                out = (nil, nil, "AI service HTTP \(http.statusCode): " + String(text.prefix(400))); return
+                out = (nil, nil, H5GService.httpError(http.statusCode, text, req)); return
             }
             guard let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let t = j["text"] as? String else {
@@ -22488,6 +22634,13 @@ if CommandLine.arguments.contains("--service-info") {
         exit(0)
     }
     app.run()
+}
+
+// Free:  Navigator --vertex-status — who the AI service sees, through Google's gate (DEVOP-9774): the email, or why not.
+if CommandLine.arguments.contains("--vertex-status") {
+    let who = H5GService.me()
+    print(who.email.map { "signed in as \($0)" } ?? "not signed in: \(who.error ?? "no reply")")
+    exit(who.email == nil ? 1 : 0)
 }
 
 // Nano Banana 3, headless (PAID; for checking each feature end to end):
