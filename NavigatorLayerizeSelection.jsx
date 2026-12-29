@@ -56,6 +56,11 @@
  * `node client.mjs login` done once. Without it the button explains itself and everything else works
  * exactly as before: the fal.ai key and the typed element list are all layerizing has ever needed.
  * The service URL is read from the installed client, never written here, because this file is public.
+ *
+ * THE GATEWAY (24 Dec 2026, DEVOP-9774): Google's Identity-Aware Proxy now stands in front of that service, so
+ * Analyze sends two sign-ins: the service session (token.json) and a Google ID token (google.json). Both come from
+ * ~/.h5g-ai-gen, shared by the H5G AI tools. The Google one is renewed here when it is about to end. The code is the
+ * same as in AI_Image_Edit_Update.jsx 3.3.0; change both together.
  */
 
 #target photoshop
@@ -156,6 +161,7 @@ function logStart() {
     log("when:       " + (new Date()).toString());
     log("photoshop:  " + app.name + " " + app.version);
     log("os:         " + $.os);
+    log("version:    2026-12-24 (works through the company gateway)");
     log("script:     " + (typeof $.fileName === "string" ? $.fileName : "(unknown)"));
     log("");
 }
@@ -461,65 +467,189 @@ function h5gToken() {
     } catch (e) { return null; }
 }
 
-// Google's gate in front of the service (DEVOP-9774, 24 Dec 2026): every request also carries a Google ID token in
-// Proxy-Authorization. One sign-in per computer, shared by every H5G tool: ~/.h5g-ai-gen/google.json {id_token,
-// refresh_token, saved} and device-client.json {client_id, client_secret}, made by Navigator's AI > Sign in to Google,
-// `node client.mjs login` or the Loc Tool. Renewed here with curl when it is about to end. Never logged or shown.
-function readJsonFile(f) {
-    try {
-        if (!f.exists) { return null; }
-        f.encoding = "UTF-8"; f.open("r"); var t = f.read(); f.close();
-        return JSON.parse(t);
-    } catch (e) { return null; }
+// ----- Google sign-in for the gateway in front of the service (DEVOP-9774) -----
+//
+// ~/.h5g-ai-gen is shared by every H5G AI tool on the computer: google.json {id_token, refresh_token, saved} and
+// device-client.json {client_id, client_secret}. Nothing read from them may reach the log, a message or a command
+// line: curl gets it from a private temporary file (see privateCurl).
+var GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+
+function sharedFile(name) {
+    var home = homeDir();
+    return home ? new File(home + "/.h5g-ai-gen/" + name) : null;
 }
-function b64urlDecode(s) {
-    var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", out = "", bits = 0, val = 0;
-    s = String(s).replace(/-/g, "+").replace(/_/g, "/").replace(/[=]+$/, "");
-    for (var i = 0; i < s.length; i++) {
-        var c = chars.indexOf(s.charAt(i)); if (c < 0) { continue; }
-        val = (val << 6) | c; bits += 6;
-        if (bits >= 8) { bits -= 8; out += String.fromCharCode((val >> bits) & 255); }
+
+function readShared(name) {
+    try {
+        var f = sharedFile(name);
+        if (!f || !f.exists) return {};
+        f.encoding = "UTF-8";
+        if (!f.open("r")) return {};
+        var txt = f.read(); f.close();
+        var value = JSON.parse(txt);
+        return (value && typeof value === "object") ? value : {};
+    } catch (e) {
+        log("~/.h5g-ai-gen/" + name + " could not be read as JSON."); // not e: it can quote the file
+        return {};
+    }
+}
+
+// Write a file only its owner can read. On Windows the user's own profile and temp folders already are.
+function writePrivate(file, text) {
+    if (!IS_WINDOWS) app.system('umask 077; : > "' + file.fsName + '"');
+    file.encoding = "UTF-8";
+    file.lineFeed = "Unix";
+    if (!file.open("w")) return false;
+    var ok = file.write(text);
+    return file.close() && ok;
+}
+
+// Seconds an ID token has left, from its own "exp" (0 when it can't be read).
+function secondsLeft(token) {
+    var part = String(token || "").split(".")[1];
+    if (!part) return 0;
+    var abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    var bits = 0, held = 0, out = "";
+    for (var i = 0; i < part.length; i++) {
+        var v = abc.indexOf(part.charAt(i));
+        if (v < 0) break; // "=" padding
+        held = ((held << 6) | v) & 0xFFFF;
+        bits += 6;
+        if (bits >= 8) { bits -= 8; out += String.fromCharCode((held >> bits) & 255); }
+    }
+    var m = /"exp"\s*:\s*(\d+)/.exec(out);
+    return m ? Number(m[1]) - Math.floor(new Date().getTime() / 1000) : 0;
+}
+
+// One curl whose secrets stay out of the command line and the log. secretLines are curl config lines.
+// Returns {status, gateway, body}: status 0 means no answer; gateway means Google's gateway answered,
+// not the service behind it.
+function privateCurl(secretLines, args) {
+    var cfg = tempFile("h5g_request", "cfg");
+    var head = tempFile("h5g_headers", "txt");
+    var out = { status: 0, gateway: false, body: null };
+    try {
+        if (!writePrivate(cfg, secretLines.join("\n") + "\n")) {
+            log("Could not write the temporary request file.");
+            return out;
+        }
+        out.body = curl('-s -S -K "' + cfg.fsName + '" -D "' + head.fsName + '" ' + args);
+        if (head.exists && head.open("r")) {
+            var lines = head.read().split(/[\r\n]+/);
+            head.close();
+            // The last block counts: "100 Continue" or a network proxy's answer can come before it.
+            for (var i = 0; i < lines.length; i++) {
+                var m = /^HTTP\/[\d.]+\s+(\d{3})/i.exec(lines[i]);
+                if (m) { out.status = Number(m[1]); out.gateway = false; }
+                else if (/^x-goog-iap-generated-response\s*:\s*true/i.test(lines[i])) out.gateway = true;
+            }
+        }
+        // The service always answers in JSON; a plain 401/403 page is the gateway's.
+        if ((out.status === 401 || out.status === 403) && !/^\s*\{/.test(out.body || "")) out.gateway = true;
+    } finally {
+        if (cfg.exists) { cfg.remove(); }
+        if (head.exists) { head.remove(); }
     }
     return out;
 }
-function idTokenLive(tok) {   // sent only with five minutes of life left; Google makes them for an hour
-    try {
-        var claims = JSON.parse(b64urlDecode(String(tok).split(".")[1]));
-        return typeof claims.exp === "number" && claims.exp - (new Date().getTime() / 1000) > 300;
-    } catch (e) { return false; }
+
+// A Google ID token for the gateway, renewed when it is about to end (renew: true renews it regardless).
+// Returns {token} or {problem: "google-none" | "google-ended" | "google-unreachable"}.
+function googleToken(renew) {
+    var RENEW_BEFORE = 300; // seconds; Google makes them for an hour
+    var saved = readShared("google.json");
+    if (!renew && secondsLeft(saved.id_token) > RENEW_BEFORE) return { token: String(saved.id_token) };
+    var client = readShared("device-client.json");
+    if (!saved.refresh_token || !client.client_id) {
+        log("Google sign-in: none on this computer that can be renewed.");
+        return { problem: "google-none" };
+    }
+    function field(name, value) {
+        return 'data-urlencode = "' + name + "=" + String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+    }
+    var r = privateCurl([
+        field("client_id", client.client_id), field("client_secret", client.client_secret || ""),
+        field("refresh_token", saved.refresh_token), field("grant_type", "refresh_token")
+    ], '--max-time 30 "' + GOOGLE_TOKEN_URL + '"');
+    var reply = null;
+    if (r.status === 200) { try { reply = JSON.parse(r.body); } catch (e) { reply = null; } }
+    if (!reply || !reply.id_token) {
+        log("Google sign-in could not be renewed (HTTP " + r.status + ").");
+        return { problem: (r.status === 0 || r.status === 429 || r.status >= 500) ? "google-unreachable" : "google-ended" };
+    }
+    saveGoogle(reply);
+    log("Google sign-in renewed.");
+    return { token: String(reply.id_token) };
 }
-function googleIdToken() {
-    var home = homeDir(); if (!home) { return null; }
-    var gf = new File(home + "/.h5g-ai-gen/google.json"), saved = readJsonFile(gf);
-    if (saved && saved.id_token && idTokenLive(saved.id_token)) { return String(saved.id_token); }
-    var client = readJsonFile(new File(home + "/.h5g-ai-gen/device-client.json"));
-    if (!saved || !saved.refresh_token || !client || !client.client_id) { return null; }
-    var form = tempFile("google_renew", "txt");   // the secrets go to curl in a file, never on the command line
-    form.encoding = "UTF-8"; form.open("w");
-    form.write("client_id=" + encodeURIComponent(client.client_id) + "&client_secret=" + encodeURIComponent(client.client_secret || "") +
-               "&refresh_token=" + encodeURIComponent(saved.refresh_token) + "&grant_type=refresh_token");
-    form.close();
-    var resp = curl('-s -S --max-time 30 -X POST "https://oauth2.googleapis.com/token" --data @"' + form.fsName + '"');
-    try { form.remove(); } catch (e0) {}
-    var body = null; try { body = JSON.parse(resp); } catch (e1) { body = null; }
-    if (!body || !body.id_token) { log("Google did not renew the sign-in" + (body && body.error ? " (" + body.error + ")" : "")); return null; }
-    var d = new Date();
-    function p(n) { return (n < 10 ? "0" : "") + n; }
-    var iso = d.getUTCFullYear() + "-" + p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate()) + "T" + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + ":" + p(d.getUTCSeconds()) + "Z";
+
+// Save a renewed sign-in for every tool: written whole beside google.json, then moved over it.
+function saveGoogle(reply) {
+    var target = sharedFile("google.json");
+    var fresh = new File(target.parent.fsName + "/.token-" + new Date().getTime() + ".tmp");
     try {
-        gf.encoding = "UTF-8";
-        if (gf.open("w")) {   // the same file, so it keeps its owner-only permissions
-            gf.write('{"id_token":' + JSON.stringify(String(body.id_token)) + ',"refresh_token":' +
-                     JSON.stringify(String(body.refresh_token || saved.refresh_token)) + ',"saved":"' + iso + '"}');
-            gf.close();
+        var next = readShared("google.json"); // read again: another tool may have written it meanwhile
+        next.id_token = String(reply.id_token);
+        if (reply.refresh_token) next.refresh_token = String(reply.refresh_token);
+        next.saved = isoNow();
+        // Without a refresh token the file would sign every tool out, so it is left as it was.
+        if (next.refresh_token && writePrivate(fresh, JSON.stringify(next))) {
+            app.system(IS_WINDOWS
+                ? 'cmd.exe /c "move /Y "' + fresh.fsName + '" "' + target.fsName + '" >nul 2>&1"'
+                : '/bin/mv -f "' + fresh.fsName + '" "' + target.fsName + '"');
         }
-    } catch (e2) {}
-    return String(body.id_token);
+        if (readShared("google.json").id_token !== next.id_token) {
+            log("The renewed Google sign-in could not be saved; it is used for this request only.");
+        }
+    } catch (e) {
+        log("The renewed Google sign-in could not be saved; it is used for this request only.");
+    }
+    if (new File(fresh.fsName).exists) new File(fresh.fsName).remove();
 }
-/// The curl headers every request to the service carries.
-function h5gHeaders(token) {
-    var g = googleIdToken();
-    return '-H "Authorization: Bearer ' + token + '" ' + (g ? '-H "Proxy-Authorization: Bearer ' + g + '" ' : '');
+
+function isoNow() {
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    var d = new Date();
+    return d.getUTCFullYear() + "-" + p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate()) +
+           "T" + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + ":" + p(d.getUTCSeconds()) + "Z";
+}
+
+// One call to the service with both sign-ins. Returns {status, body, problem}; problem is null or a key of
+// signInMessage. When the gateway refuses, nothing reached the service or was billed, so it is sent once more
+// with a renewed Google sign-in.
+function callService(session, args) {
+    if (!/^[\w.\-]+$/.test(String(session))) return { status: 0, body: null, problem: "session" };
+    function send(google) {
+        return privateCurl(['header = "Authorization: Bearer ' + session + '"',
+                                  'header = "Proxy-Authorization: Bearer ' + google + '"'], args);
+    }
+    var g = googleToken(false);
+    if (!g.token) return { status: 0, body: null, problem: g.problem };
+    var r = send(g.token);
+    if (r.gateway && r.status >= 400) {
+        log("The gateway refused the request (HTTP " + r.status + "); renewing the Google sign-in once.");
+        g = googleToken(true);
+        if (!g.token) return { status: r.status, body: r.body, problem: g.problem };
+        r = send(g.token);
+    }
+    r.problem = (r.gateway && r.status >= 300) ? "gateway" : (r.status === 401 ? "session" : null);
+    if (r.problem) log("H5G Vertex sign-in problem: " + r.problem + " (HTTP " + r.status + ")");
+    return r;
+}
+
+function signInMessage(problem) {
+    if (problem === "google-none") {
+        return "this computer has no Google sign-in for the AI service yet. Click Connections, then Sign in to Vertex.";
+    }
+    if (problem === "google-ended") {
+        return "this computer's Google sign-in has ended. Click Connections, then Sign in to Vertex.";
+    }
+    if (problem === "google-unreachable") {
+        return "Google could not be reached to renew your sign-in. Check your connection and try again.";
+    }
+    if (problem === "gateway") {
+        return "the company gateway refused your Google sign-in. Signing in again won't help: ask IT (DEVOP-9774).";
+    }
+    return "your AI service session has ended. Click Connections, then Sign in to Vertex.";
 }
 
 /// The metered service's URL: the env var the client honours, else scraped out of the client itself.
@@ -940,9 +1070,12 @@ function showConnections() {
         forgetKey.enabled = (readStoredKey() !== null);
 
         var tok = h5gToken(), url = h5gServiceURL();
-        if (tok !== null && url !== null) {
+        if (tok !== null && url !== null && !readShared("google.json").refresh_token) {
+            vxStatus.text = "Your AI service session is saved, but this computer has no Google sign-in for the\n" +
+                            "company gateway yet. Click Sign in to Vertex.";
+        } else if (tok !== null && url !== null) {
             waitingForSignIn = false;
-            vxStatus.text = "Signed in. Analyze is available.";
+            vxStatus.text = "Both sign-ins are saved. Re-check asks the service whether they work.";
         } else if (resolveH5GClient() === null) {
             vxStatus.text = "The h5g-ai-connect skill isn't installed, so Analyze is unavailable.\n" +
                             "Everything else works with just a fal.ai key.";
@@ -969,7 +1102,16 @@ function showConnections() {
         vxStatus.text = "Pick your @high5games.com account in the browser.\n" +
                         "This updates by itself when you come back to Photoshop.";
     };
-    recheck.onClick = refresh;
+    recheck.onClick = function () {
+        refresh();
+        var tok = h5gToken(), url = h5gServiceURL(), j = null;
+        if (tok === null || url === null) { return; }
+        var r = callService(tok, '--max-time 20 "' + url + '/v1/me"');
+        try { j = JSON.parse(r.body); } catch (e) { j = null; }
+        vxStatus.text = (r.status === 200 && j && j.email) ? "Working, signed in as " + j.email + ". Analyze is available."
+                      : (r.problem ? "Not working: " + signInMessage(r.problem)
+                                   : "The AI service did not answer (" + (r.status ? "HTTP " + r.status : "no connection") + ").");
+    };
     // Coming back from the browser re-checks on its own; Re-check stays as a manual fallback.
     w.onActivate = function () { if (waitingForSignIn) { refresh(); } };
 
@@ -992,6 +1134,7 @@ function logConnections() {
     log("  node:         " + (node === null ? "NOT FOUND" : node));
     log("  PATH:         " + ($.getenv("PATH") || "(empty)"));
     log("  vertex token: " + (h5gToken() === null ? "not signed in" : "present"));
+    log("  google:       " + (readShared("google.json").refresh_token ? "present" : "not signed in"));
     var url = h5gServiceURL();
     log("  service url:  " + (url === null ? "could not be resolved" : "resolved"));
     log("  analyze:      " + ((h5gToken() !== null && url !== null) ? "available" : "unavailable"));
@@ -1013,11 +1156,6 @@ function isTransientError(msg) {
 function friendlyError(msg) {
     if (isTransientError(msg)) { return "the AI service is busy \u2014 try Analyze again in a moment"; }
     var s = String(msg);
-    // Google's gate answers in plain text ("Invalid IAP credentials"), not the service's JSON.
-    if (/IAP credentials/i.test(s)) {
-        return /empty token/i.test(s) ? "the AI service needs your Google sign-in on this computer: Navigator > AI > Sign in to Google"
-                                      : "Google refused your sign-in at the AI service; your account may not have access yet (DEVOP-9774)";
-    }
     var cut = s.indexOf("<!DOCTYPE");
     if (cut < 0) { cut = s.indexOf("<html"); }
     if (cut >= 0) { s = s.substring(0, cut); }
@@ -1142,6 +1280,11 @@ function requestPlan(pngFile, purpose) {
                  error: "the h5g-ai-connect client isn't installed on this Mac, so there is no " +
                         "service to ask" };
     }
+    var google = googleToken(false);      // before the image is encoded, so it stops early
+    if (!google.token) {
+        log("analyze not sent: " + google.problem);
+        return { plan: null, cost: 0, error: signInMessage(google.problem) };
+    }
     var b64 = base64Of(pngFile);
     if (b64 === null) { return { plan: null, cost: 0, error: "could not encode the image" }; }
 
@@ -1167,9 +1310,13 @@ function requestPlan(pngFile, purpose) {
         "  purpose: " + purpose.label + "  model: " + PLAN_MODEL + "  thinking: " + PLAN_THINKING);
     var lastError = "no response";
     for (var attempt = 0; attempt < 2; attempt++) {
-        var resp = curl('-s -S --max-time 120 -X POST ' + h5gHeaders(token) +
+        var reply = callService(token, '--max-time 120 -X POST ' +
                         '-H "Content-Type: application/json" "' + base + '/v1/vision" ' +
                         '-d @"' + payload.fsName + '"');
+        if (reply.problem) {
+            return { plan: null, cost: 0, error: signInMessage(reply.problem) };
+        }
+        var resp = reply.body;
         if (resp) {
             var j = null;
             try { j = JSON.parse(resp); } catch (e) { j = null; }
