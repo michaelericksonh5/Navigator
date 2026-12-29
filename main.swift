@@ -3845,8 +3845,9 @@ enum VertexSetup {
         guard H5GService.baseURL != nil else { meterSignIn(completion: completion); return }
         DispatchQueue.global(qos: .userInitiated).async {
             if GoogleIdentity.idToken() == nil {
-                guard let client = GoogleIdentity.deviceClient() else {
-                    DispatchQueue.main.async { completion(nil, "This Mac doesn’t have the AI service’s sign-in client yet (device-client.json), so Google’s gate in front of the service can’t be passed here. Ask Michael for it (DEVOP-9774) and put it in ~/.h5g-ai-gen.") }
+                guard let client = GoogleIdentity.deviceClient()
+                        ?? DispatchQueue.main.sync(execute: { MainActor.assumeIsolated { chooseSignInFile() } }) else {
+                    DispatchQueue.main.async { completion(nil, "This Mac still needs the sign-in file (device-client.json). Once you have it, choose AI ▸ Sign in to Google again.") }
                     return
                 }
                 let r = GoogleIdentity.deviceSignIn(client) { code, url in MainActor.assumeIsolated { showGoogleCode(code, url) } }
@@ -3857,6 +3858,32 @@ enum VertexSetup {
                 if let email = who.email { completion(email, nil) } else { meterSignIn(completion: completion) }
             } }
         }
+    }
+
+    /// The sign-in file is missing and gcloud couldn't fetch it: let the person choose the one they were given. Asks again
+    /// after a wrong file; nil when they cancel.
+    @MainActor private static func chooseSignInFile() -> [String: String]? {
+        var problem: String?
+        while true {
+            let a = signInFileAlert(problem)
+            guard a.runModal() == .alertFirstButtonReturn else { return nil }
+            let p = NSOpenPanel()
+            p.message = "Choose the sign-in file (device-client.json)"
+            p.canChooseDirectories = false; p.allowsMultipleSelection = false
+            p.allowedContentTypes = [.json]
+            p.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            guard p.runModal() == .OK, let u = p.url else { return nil }
+            problem = GoogleIdentity.keepClient(from: u)
+            if problem == nil { return GoogleIdentity.deviceClient() }
+        }
+    }
+    @MainActor static func signInFileAlert(_ problem: String?) -> NSAlert {
+        let a = NSAlert()
+        a.messageText = problem == nil ? "Choose the sign-in file" : "That file can’t be used"
+        a.informativeText = (problem.map { $0 + "\n\n" } ?? "")
+            + "Signing in needs a small file, device-client.json, once on this Mac. If you don’t have it, ask Michael Erickson.\n\nNavigator keeps a private copy, and Google’s sign-in comes next."
+        a.addButton(withTitle: "Choose File…"); a.addButton(withTitle: "Cancel")
+        return a
     }
 
     /// The code of Google's device sign-in, shown once and copied, with Google's page opened beside it.
@@ -21062,6 +21089,7 @@ enum GoogleIdentity {
               FileManager.default.createFile(atPath: tmp.path, contents: d, attributes: [.posixPermissions: 0o600]) else { return }
         _ = try? FileManager.default.replaceItemAt(u, withItemAt: tmp)
         if FileManager.default.fileExists(atPath: tmp.path) { try? FileManager.default.moveItem(at: tmp, to: u) }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: u.path)   // a replaced file keeps its old ones
     }
     private static func now() -> String { let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime]; return f.string(from: Date()) }
 
@@ -21101,26 +21129,35 @@ enum GoogleIdentity {
 
     /// This Mac's sign-in client: device-client.json, else from Secret Manager when gcloud may read it.
     static func deviceClient() -> [String: String]? {
-        let have = read(clientFile)
-        if let id = have["client_id"] as? String, let secret = have["client_secret"] as? String, !id.isEmpty, !secret.isEmpty {
-            return ["client_id": id, "client_secret": secret]
-        }
+        if let have = GoogleTokenRules.signInClient(try? Data(contentsOf: clientFile)) { return have }
         for g in [NSHomeDirectory() + "/google-cloud-sdk/bin/gcloud", "/opt/homebrew/bin/gcloud", "/usr/local/bin/gcloud"]
             where FileManager.default.isExecutableFile(atPath: g) {
             guard let out = try? ExternalProcess.run(g, arguments: ["secrets", "versions", "access", "latest", "--secret=ai-gen-meter-device-oauth",
                                                                     "--project=h5g-ai-gen", "--quiet"], timeout: 60).completed(),
-                  out.status == 0, let j = try? JSONSerialization.jsonObject(with: out.stdout) as? [String: Any],
-                  let id = j["client_id"] as? String, let secret = j["client_secret"] as? String else { continue }
-            savePrivate(["client_id": id, "client_secret": secret], to: clientFile)
-            return ["client_id": id, "client_secret": secret]
+                  out.status == 0, let client = GoogleTokenRules.signInClient(out.stdout) else { continue }
+            savePrivate(client, to: clientFile)
+            return client
         }
         return nil
+    }
+    /// The sign-in file a person was given: checked, then kept privately for every H5G tool on this Mac. An error to show, or nil.
+    static func keepClient(from file: URL) -> String? {
+        guard let client = GoogleTokenRules.signInClient(try? Data(contentsOf: file)) else {
+            return "“\(file.lastPathComponent)” isn’t the sign-in file. It has to hold a client_id and a client_secret."
+        }
+        savePrivate(client, to: clientFile)
+        return GoogleTokenRules.signInClient(try? Data(contentsOf: clientFile)) == client ? nil
+            : "Navigator couldn’t save the sign-in file in ~/.h5g-ai-gen."
     }
 
     /// Google's device sign-in: Navigator shows a short code and opens Google's page; the person enters it. Runs off the
     /// main thread; `show(code, url)` is called on the main thread. The ID token, or an error.
     static func deviceSignIn(_ client: [String: String], show: @escaping (String, URL) -> Void) -> (String?, String?) {
         let (status, start) = post("https://oauth2.googleapis.com/device/code", ["client_id": client["client_id"] ?? "", "scope": "openid email"])
+        if start["error"] as? String == "invalid_client" {   // kept, it would be used again every time and nobody asked for a better one
+            try? FileManager.default.removeItem(at: clientFile)
+            return (nil, "Google doesn’t accept the sign-in file on this Mac, so Navigator has removed its copy. Choose AI ▸ Sign in to Google again to pick the right one.")
+        }
         guard status == 200, let code = start["user_code"] as? String, let device = start["device_code"] as? String,
               let page = (start["verification_url"] as? String).flatMap(URL.init(string:)), page.scheme == "https" else {
             return (nil, "Google didn’t start the sign-in (HTTP \(status)).")

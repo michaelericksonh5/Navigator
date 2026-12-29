@@ -4973,6 +4973,13 @@ enum GoogleTokenRules {
         guard let token, !token.isEmpty, let exp = claims(token)["exp"] as? Double else { return false }
         return exp - now > 300
     }
+    /// The two values of the sign-in file (device-client.json), or nil when it isn't one.
+    static func signInClient(_ data: Data?) -> [String: String]? {
+        guard let data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = j["client_id"] as? String, let secret = j["client_secret"] as? String,
+              ![id, secret].contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
+        return ["client_id": id, "client_secret": secret]
+    }
     /// What a 401/403 means. The service answers in JSON; plain text or HTML is Google's gate in front of it, and calling
     /// that an expired session sent people to sign in again, which changes nothing.
     static func refusal(status: Int, text: String, sentGoogle: Bool) -> String {

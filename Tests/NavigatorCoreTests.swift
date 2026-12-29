@@ -15231,6 +15231,15 @@ final class GoogleTokenRulesTests: XCTestCase {
         XCTAssertFalse(GoogleTokenRules.isLive("garbage", now: 1000))
         XCTAssertEqual(GoogleTokenRules.claims(jwt(["email": "a@high5games.com"]))["email"] as? String, "a@high5games.com")
     }
+    func testSignInFileNeedsBothValues() {
+        func client(_ s: String) -> [String: String]? { GoogleTokenRules.signInClient(Data(s.utf8)) }
+        XCTAssertEqual(client(#"{"client_id":"a","client_secret":"b","extra":1}"#), ["client_id": "a", "client_secret": "b"])
+        XCTAssertEqual(client("\u{FEFF}" + #"{"client_id":"a","client_secret":"b"}"#), ["client_id": "a", "client_secret": "b"])
+        for bad in ["", "[]", "text", #"{"client_id":"a"}"#, #"{"client_id":"a","client_secret":" "}"#, #"{"client_id":1,"client_secret":"b"}"#] {
+            XCTAssertNil(client(bad), bad)
+        }
+        XCTAssertNil(GoogleTokenRules.signInClient(nil))
+    }
     func testGateRefusalIsNotCalledAnExpiredSession() {
         XCTAssertTrue(GoogleTokenRules.refusal(status: 401, text: "Invalid IAP credentials: empty token", sentGoogle: false).contains("Google sign-in on this Mac"))
         XCTAssertTrue(GoogleTokenRules.refusal(status: 401, text: "Invalid IAP credentials", sentGoogle: true).contains("DEVOP-9774"))

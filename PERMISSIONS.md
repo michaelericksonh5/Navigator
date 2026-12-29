@@ -159,13 +159,18 @@ but they fail in the same "why isn't this working" way, so they belong on the ch
 
 | Provider | What it powers | How it's set up | Stored where |
 |---|---|---|---|
-| **Vertex** (Google, company-metered) | Restyle, Imagen upscale, Prep-for-AI models | Browser sign-in, **no key** — AI ▸ Sign in to Vertex (Imagen)… | `~/.h5g-ai-gen/token.json`, ~30 days |
+| **Vertex** (Google, company-metered) | Restyle, Imagen upscale, Prep-for-AI models | Browser sign-in, **no key** — AI ▸ Sign in to Google… | `~/.h5g-ai-gen/token.json`, ~30 days |
 | **fal.ai** | AI upscaling (SeedVR2, Crystal, AuraSR, Topaz, Recraft) | AI ▸ API Keys… | your **login keychain** |
 | **OpenAI** | not wired up yet — reserved for gpt-image surfaces | AI ▸ API Keys… | your **login keychain** |
 
 **Vertex is a sign-in, not a key.** If something tells you to install `gcloud`, run
 `gcloud auth`, or set `GOOGLE_APPLICATION_CREDENTIALS`, that is the wrong path and it also
 breaks the fal/OpenAI paths. Sign-in lasts about 30 days, then asks once more.
+
+Navigator signs in by itself; no Claude, Node or plugin is needed. The first sign-in on a Mac may ask
+for the sign-in file, `device-client.json`: click **Choose File…** and pick the one you were given (ask
+Michael Erickson if you don't have it). Navigator checks it, keeps a private copy that every H5G AI
+tool on the Mac shares, and goes on to Google's code. Don't put that file in a project or a chat.
 
 ### The keychain prompt after every Navigator update
 
@@ -191,16 +196,11 @@ nothing in Navigator can avoid it without a paid Developer ID.
 
 ### Checking what's set
 
-```bash
-# Vertex: signed in as who?
-node ~/.claude/skills/h5g-ai-connect/client.mjs whoami
+- **Vertex:** AI ▸ Vertex Status… says which account the service sees, or why it doesn't.
+- **fal / OpenAI:** the Setup Assistant shows whether each key is saved and accepted. Change them in
+  AI ▸ API Keys….
 
-# fal / OpenAI: configured, and from which source?
-node ~/.claude/skills/h5g-ai-connect/keys.mjs status
-```
-
-Never paste a key into a chat window or a support ticket. `keys.mjs set fal` prompts for it
-with the input masked.
+Never paste a key into a chat window or a support ticket.
 
 ---
 
