@@ -5034,6 +5034,28 @@ final class TransferFallbackTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: dst, encoding: .utf8), "SOMEONE ELSE'S FILE")
     }
 
+    /// 2.29.20 and earlier: a folder holding one unreadable file arrived EMPTY and was reported
+    /// as copied; with Replace, the folder already there was deleted for it.
+    func testAFolderThatCannotBeReadWholeFailsAndLeavesWhatWasThere() throws {
+        let fm = FileManager.default, dir = try tempDir()
+        let src = dir.appendingPathComponent("Art"), into = dir.appendingPathComponent("into"), dest = into.appendingPathComponent("Art")
+        let locked = src.appendingPathComponent("locked.txt")
+        defer { chmod(locked.path, 0o600); try? fm.removeItem(at: dir) }
+        for d in [src, dest] { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
+        try "good".write(to: src.appendingPathComponent("good.txt"), atomically: true, encoding: .utf8)
+        try "secret".write(to: locked, atomically: true, encoding: .utf8)
+        try "keep me".write(to: dest.appendingPathComponent("old.txt"), atomically: true, encoding: .utf8)
+        chmod(locked.path, 0)
+        for useBytes in [false, true] {
+            let plan = Transfer.plan(sources: [src], into: into, move: false, conflictNames: ["Art"]) { _ in .replace }
+            let r = Transfer.execute(plan, useBytes: useBytes)
+            XCTAssertEqual(r.outcomes[0].status, .failed)
+            XCTAssertFalse(r.outcomes[0].failures.isEmpty)
+            XCTAssertEqual(try String(contentsOf: dest.appendingPathComponent("old.txt"), encoding: .utf8), "keep me")
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: into.path), ["Art"])   // no staging left behind
+        }
+    }
+
     /// macOS blames the startup disk for a read-only network share. Verified live against a
     /// read-only SMB mount: code 642, real volume "Games", message naming "Macintosh HD".
     func testReadOnlyVolumeFailureNamesTheRealVolume() {

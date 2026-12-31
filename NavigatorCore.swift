@@ -6740,6 +6740,10 @@ enum FileOperations {
 func copyWithProgress(_ src: URL, _ dst: URL,
                              isCancelled: @escaping () -> Bool = { false },
                              onBytes: @escaping (Int64) -> Void) throws {
+    // A folder too would "succeed" here as an empty one; the caller falls back to copyItem.
+    if (try FileManager.default.attributesOfItem(atPath: src.path))[.type] as? FileAttributeType == .typeDirectory {
+        throw POSIXError(.EISDIR)
+    }
     final class Box {
         let cb: (Int64) -> Void; let cancelled: () -> Bool
         init(_ c: @escaping (Int64) -> Void, _ x: @escaping () -> Bool) { cb = c; cancelled = x }
@@ -7466,8 +7470,12 @@ func arrivedComplete(_ src: URL, _ dst: URL) -> Bool {
 ///
 /// The fallback for a destination that cannot hold Mac metadata. COPYFILE_EXCL so it can
 /// never overwrite something that appeared in the meantime.
+///
+/// Regular files only: given a folder, copyfile makes an EMPTY one and reports success, so a
+/// folder holding one unreadable file arrived empty and was counted as copied.
 func copyDataOnly(_ src: URL, _ dst: URL) -> Bool {
-    copyfile(src.path, dst.path, nil,
+    let type = (try? FileManager.default.attributesOfItem(atPath: src.path))?[.type] as? FileAttributeType
+    return type == .typeRegular && copyfile(src.path, dst.path, nil,
              copyfile_flags_t(COPYFILE_DATA | COPYFILE_STAT | COPYFILE_EXCL)) == 0
 }
 
